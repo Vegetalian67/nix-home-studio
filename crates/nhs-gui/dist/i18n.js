@@ -211,7 +211,7 @@ const I18N = {
 
     read_only_title: "Read-only layout",
     notice_profile_only:
-      "No Home Manager configuration was found for this user, so there is nothing to edit yet. Install Home Manager, then refresh.",
+      "No editable Home Manager configuration (home.nix or flake.nix) was found for this user. Installed generations are still visible in History; create a configuration file to edit packages.",
     notice_flake_nixos:
       "This looks like a NixOS system configuration. NixOS integration is read-only in this version.",
     notice_unknown:
@@ -492,7 +492,7 @@ const I18N = {
 
     read_only_title: "只读布局",
     notice_profile_only:
-      "这个用户下没有找到 Home Manager 配置，暂时没有可编辑的内容。安装 Home Manager 后点刷新。",
+      "这个用户下没有找到可编辑的 Home Manager 配置（home.nix 或 flake.nix）。已安装的 generation 仍可在 History 中查看；创建配置文件后才能编辑包。",
     notice_flake_nixos:
       "这看起来是 NixOS 系统配置。此版本对 NixOS 只读。",
     notice_unknown: "无法识别配置布局，为保证安全已禁用编辑。",

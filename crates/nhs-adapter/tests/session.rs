@@ -40,7 +40,11 @@ impl Runner for FakeRunner {
         _sink: &mut dyn FnMut(Stream, &str),
     ) -> Result<Outcome, RunError> {
         assert_eq!(spec.program, Program::HomeManager);
-        assert!(spec.args.is_empty(), "the approved call has no arguments");
+        assert_eq!(
+            spec.args,
+            vec![std::ffi::OsString::from("generations")],
+            "the approved call is exactly `home-manager generations`"
+        );
         assert!(spec.timeout <= Duration::from_secs(10));
         Ok(Outcome {
             status: std::process::ExitStatus::from_raw(if self.success { 0 } else { 1 }),
@@ -549,6 +553,57 @@ fn history_lists_generations_for_a_classic_layout() {
                 generations.first().is_some_and(|g| g.current),
                 "the profile target is marked current"
             );
+        }
+        other => panic!("expected HistoryLoaded, got {other:?}"),
+    }
+}
+
+/// A store-only `home-manager` must be used by the history cross-check, and the
+/// real output shape (which starts with a date) must not be mistaken for ids.
+#[test]
+fn history_uses_the_store_toolchain_and_parses_the_real_generation_shape() {
+    let fixture = Fixture::profile_only();
+    let bin = fixture
+        .dir
+        .path()
+        .join("store/abc-home-manager-0-unstable-2026-08-06/bin");
+    fs::create_dir_all(&bin).expect("store bin");
+    let tool = bin.join("home-manager");
+    fs::write(
+        &tool,
+        "#!/bin/sh\nprintf '%s\\n' '2026-11-10 00:14 : id 3 -> /nix/store/hm-gen3-home-manager-generation (current)'\n",
+    )
+    .expect("fake store tool");
+    let mut permissions = fs::metadata(&tool).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&tool, permissions).expect("chmod");
+
+    let env = nhs_core::EnvView {
+        home: fixture.home.clone(),
+        user: Some("tester".to_string()),
+        path_entries: Vec::new(),
+        xdg_config_home: None,
+        xdg_state_home: None,
+        store_root: fixture.dir.path().join("store"),
+    };
+    let session = Session::with_env(env, fixture.state.clone());
+
+    match session.history() {
+        Event::HistoryLoaded {
+            generations,
+            cross_check,
+            ..
+        } => {
+            assert_eq!(
+                cross_check,
+                GenerationCrossCheck::Agree {
+                    ids: vec![3],
+                    current: Some(3)
+                },
+                "the date at the start of the line must not become an id"
+            );
+            assert_eq!(generations.len(), 1);
+            assert!(generations.first().is_some_and(|g| g.current));
         }
         other => panic!("expected HistoryLoaded, got {other:?}"),
     }

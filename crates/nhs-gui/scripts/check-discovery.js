@@ -105,6 +105,21 @@ if (!unknown.includes("Read-only layout")) {
   fail("unknown layout is not marked read-only");
 }
 
+const profileOnly = render({
+  kind: "profile-only",
+  editable: false,
+  root: "/home/t/.local/state/nix/profiles",
+  main_file: null,
+  generations: 4,
+  reason: null,
+});
+if (profileOnly.includes("Install Home Manager")) {
+  fail("profile-only notice tells the user to install Home Manager even though generations exist");
+}
+if (!profileOnly.includes("Installed generations are still visible")) {
+  fail("profile-only notice does not explain that installed generations remain visible");
+}
+
 const zh = render(
   {
     kind: "profile-only",

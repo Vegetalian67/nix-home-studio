@@ -2,8 +2,10 @@
 
 Status: **WP1 and WP2 implemented 2026-11-09; WP3.0 design finalized 2026-11-13;
 WP3.1 and WP3.2 implemented 2026-11-14; WP3.3 implemented 2026-11-15; WP3.4,
-WP4, WP5 and WP6–WP8 implemented 2026-11-16; M7 closeout pending real-host
-verification.** Source of scope:
+WP4, WP5 and WP6–WP8 implemented 2026-11-16. Read-only real-host closeout
+passed 2026-11-16; the real write path (plan/validate/apply/diff/backup) is
+still unverified because this host has no editable configuration. See
+`docs/m7-real-host-closeout.md`.** Source of scope:
 `docs/product-roadmap.md` §10. This file turns the eight scope items into work
 packages with an observable acceptance test. It does **not** reopen `M7-gens`
 (generations, packaging, isolation E2E) and does not add an activation path.
@@ -569,15 +571,22 @@ or an explicit “engine output unavailable”; no write, no switch.
 
 **Acceptance (2026-11-16):**
 - The adapter makes exactly one `home-manager generations` invocation with no
-  arguments, no shell, no user input, through the existing `Program::HomeManager`
-  allowlist, with a ten-second timeout and captured output; tests assert the
-  program, empty args and timeout with a fake runner.
+  additional arguments, no shell, no user input, through the existing
+  `Program::HomeManager` allowlist, with a ten-second timeout and captured
+  output; tests assert the program, the exact `generations` argument and the
+  timeout with a fake runner.
 - Missing command, nonzero exit, timeout, cancellation or an unparsable/mismatched
   result becomes `GenerationCrossCheck::Unavailable`; it never invents a
   generation. Matching ids/current become `Agree`.
-- The History screen shows the agreement or the explicit unavailable reason;
-  no rollback/switch control was added. Real-host invocation is **unverified**
-  in this round (no safe approved real-host run was performed).
+- History uses the same resolved toolchain as validation, so a store-only
+  installation (no `home-manager` on `PATH`) is queried too.
+- The parser accepts the real line shape
+  `2026-11-10 00:14 : id 4 -> … (current)`; the leading date must never be
+  parsed as an id.
+- Real-host result (2026-11-16): History shows
+  `home-manager generations agrees: ids 1, 2, 3, 4; current 4.` No rollback or
+  switch control was added. Details and limitations:
+  `docs/m7-real-host-closeout.md`.
 
 ## WP8 — Flake Home Manager compatibility assessment
 
@@ -601,7 +610,9 @@ or unsupported flake shapes are labelled as such.
   main file, whether `home.nix` is referenced, and an explicit M8
   inputs/outputs boundary; no flake evaluation or metadata call was added.
 - `check-discovery.js` covers the supported flake-home assessment; the unknown
-  layout still shows the engine reason. Real desktop: **not run in this round**.
+  layout still shows the engine reason. The application was launched on the real
+  desktop, but the flake-home assessment itself was **not** exercised there:
+  this host has no `flake.nix` with `homeConfigurations.<user>`.
 
 ## Ordering
 

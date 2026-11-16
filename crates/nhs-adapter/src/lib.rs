@@ -220,6 +220,26 @@ impl Session {
         }
     }
 
+    /// A copy of the environment whose `PATH` starts with the resolved
+    /// `home-manager` directory.
+    ///
+    /// Discovery resolves `home-manager` from the store on a host that has none
+    /// on `PATH` (the audit host does exactly this). Every process call that is
+    /// meant to use the same toolchain has to see that directory too, otherwise a
+    /// store-only installation can be discovered but never run.
+    fn env_with_toolchain(&self) -> EnvView {
+        let mut env = self.env.clone();
+        if let Some(binary) = nhs_core::toolchain::resolve_toolchain(&RealFs, &self.env)
+            .home_manager
+            .binary()
+        {
+            if let Some(dir) = binary.parent() {
+                env.path_entries.insert(0, dir.to_path_buf());
+            }
+        }
+        env
+    }
+
     /// Validate the remembered plan in a scratch copy. `attempt` comes from the
     /// `Intent::Validate` the app produced.
     pub fn validate(
@@ -234,18 +254,7 @@ impl Session {
         let Some(prepared) = guard.as_ref() else {
             return Event::Progress("there is no plan to validate".to_string());
         };
-        // Discovery resolves `home-manager` from the store on a host that has none
-        // on PATH (the audit host does exactly this). Validation must run the same
-        // binary, otherwise a store-only installation can never be validated.
-        let mut env = self.env.clone();
-        if let Some(binary) = nhs_core::toolchain::resolve_toolchain(&RealFs, &self.env)
-            .home_manager
-            .binary()
-        {
-            if let Some(dir) = binary.parent() {
-                env.path_entries.insert(0, dir.to_path_buf());
-            }
-        }
+        let env = self.env_with_toolchain();
         let runner = RealRunner::new(&env);
         match validation::validate(
             &RealFs,
@@ -311,12 +320,14 @@ impl Session {
     /// Generations and past snapshots, read-only.
     ///
     /// The cross-check is the one approved process call: a single
-    /// `home-manager generations` with no arguments and a ten-second cap,
-    /// through the allowlisted [`Program::HomeManager`] path. Tests inject a
-    /// fake [`Runner`] through [`Self::history_with_runner`].
+    /// `home-manager generations` with no additional arguments and a ten-second cap,
+    /// through the allowlisted [`Program::HomeManager`] path. The runner uses the
+    /// resolved toolchain, so a store-only installation is queried too. Tests
+    /// inject a fake [`Runner`] through [`Self::history_with_runner`].
     #[must_use]
     pub fn history(&self) -> Event {
-        let runner = RealRunner::new(&self.env);
+        let env = self.env_with_toolchain();
+        let runner = RealRunner::new(&env);
         self.history_with_runner(&runner)
     }
 
@@ -348,6 +359,7 @@ impl Session {
 
     fn cross_check(&self, runner: &dyn Runner, state: &GenerationState) -> GenerationCrossCheck {
         let spec = CommandSpec::new(Program::HomeManager, self.env.home.clone())
+            .arg("generations")
             .with_timeout(Duration::from_secs(10));
         let mut sink = |_: Stream, _: &str| {};
         let outcome = match runner.run(&spec, &CancelToken::new(), &mut sink) {
@@ -426,27 +438,43 @@ impl Session {
 
 /// Parse the ids and current marker from `home-manager generations` output.
 ///
-/// The parser is deliberately conservative: it only accepts numeric tokens and
-/// an explicit current marker. Unrecognised output becomes `None`, which the
-/// caller reports as unavailable rather than guessing.
+/// The documented shape is:
+///
+/// ```text
+/// 2026-11-10 00:14 : id 4 -> /nix/store/... (current)
+/// ```
+///
+/// The parser only accepts an explicit `id <number>` token, with the older
+/// `* <number>` form as a fallback. It must not take the first number on the
+/// line: the real output starts with a date, and treating `2026-11-10` as a
+/// generation id makes every cross-check disagree. Unrecognised output becomes
+/// `None`, which the caller reports as unavailable rather than guessing.
 fn parse_engine_generations(stdout: &str) -> Option<(Vec<u32>, Option<u32>)> {
     let mut ids = Vec::new();
     let mut current = None;
     for line in stdout.lines() {
-        if line.trim().is_empty() {
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
-        let mut id = None;
-        for token in line.split_whitespace() {
-            let trimmed = token.trim_matches(|character: char| !character.is_ascii_digit());
-            if let Ok(value) = trimmed.parse::<u32>() {
-                id = Some(value);
-                break;
-            }
-        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let id = tokens
+            .iter()
+            .position(|token| *token == "id")
+            .and_then(|index| tokens.get(index + 1).copied())
+            .or_else(|| {
+                line.strip_prefix('*')
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .and_then(|token| {
+                token
+                    .trim_matches(|character: char| !character.is_ascii_digit())
+                    .parse::<u32>()
+                    .ok()
+            });
         if let Some(value) = id {
             ids.push(value);
-            if line.to_lowercase().contains("current") || line.trim_start().starts_with('*') {
+            if line.to_lowercase().contains("current") || line.starts_with('*') {
                 current = Some(value);
             }
         }
