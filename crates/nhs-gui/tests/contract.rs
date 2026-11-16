@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nhs_app::{App, Event, Step};
 use nhs_core::EnvView;
-use nhs_gui::bridge::{event_from_json, state_of, STATE_VERSION};
+use nhs_gui::bridge::{event_from_json, state_of, NoticeView, STATE_VERSION};
 use nhs_gui::service::Service;
 use serde_json::{json, Value};
 
@@ -422,6 +422,38 @@ fn a_non_editable_layout_has_no_inventory() -> Result<(), Box<dyn Error>> {
 // ---------------------------------------------------------------------------
 // M7 (hm) WP3.2: explicit add and remove through the bridge
 // ---------------------------------------------------------------------------
+
+#[test]
+fn notice_views_keep_stable_same_name_and_not_managed_shapes() -> Result<(), Box<dyn Error>> {
+    let same_name = NoticeView {
+        code: "same_name",
+        attr: "firefox-bin".to_string(),
+        name: Some("Firefox".to_string()),
+        related_attrs: vec!["firefox".to_string()],
+    };
+    let value = serde_json::to_value(&same_name)?;
+    assert_eq!(
+        value,
+        json!({
+            "code": "same_name",
+            "attr": "firefox-bin",
+            "name": "Firefox",
+            "related_attrs": ["firefox"],
+        })
+    );
+
+    let (_dir, service, _state) = scratch()?;
+    let _ = service.dispatch(Event::DiscoverRequested)?;
+    let state = service.dispatch(Event::PackageRemoved("ghost".to_string()))?;
+    let notice = state
+        .notices
+        .iter()
+        .find(|notice| notice.code == "not_managed")
+        .ok_or("not_managed notice missing from the bridge state")?;
+    assert_eq!(notice.attr, "ghost");
+    assert!(notice.related_attrs.is_empty());
+    Ok(())
+}
 
 #[test]
 fn explicit_add_and_remove_are_separate_sets() -> Result<(), Box<dyn Error>> {

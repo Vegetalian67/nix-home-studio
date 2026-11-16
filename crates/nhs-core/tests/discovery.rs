@@ -10,9 +10,9 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use nhs_core::{detect, Layout};
+use nhs_core::{detect, Layout, MemFs};
 
 #[test]
 fn discovery_finds_flake_home_configuration() {
@@ -78,6 +78,37 @@ fn discovery_finds_home_manager_inside_nixos() {
         }
         other => panic!("expected FlakeNixos, got {other:?}"),
     }
+}
+
+#[test]
+fn a_dangling_generation_is_listed_and_kept_as_current() {
+    let profiles = "/home/tester/.local/state/nix/profiles";
+    let missing = "/nix/store/missing-home-manager-generation";
+    let fs = MemFs::new()
+        .with_symlink(format!("{profiles}/home-manager-4-link"), missing)
+        .with_symlink(format!("{profiles}/home-manager"), missing);
+
+    let state = nhs_core::discovery::generation_state(&fs, Path::new(profiles));
+    assert_eq!(
+        state.generations.len(),
+        1,
+        "the dangling link is still a fact"
+    );
+    let generation = &state.generations[0];
+    assert_eq!(generation.id, Some(4));
+    assert_eq!(generation.target.as_deref(), Some(Path::new(missing)));
+    assert_eq!(
+        state.current,
+        Some(4),
+        "the profile link names generation 4 even though its target is missing"
+    );
+    assert!(
+        state
+            .generations
+            .iter()
+            .all(|generation| generation.id != Some(5)),
+        "NHS must not invent a replacement generation"
+    );
 }
 
 #[test]

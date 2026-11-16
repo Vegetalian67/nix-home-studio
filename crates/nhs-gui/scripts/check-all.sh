@@ -7,8 +7,8 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-GUI_TARGET=${GUI_TARGET:-/var/tmp/nhs-gui/t}
-WS_TARGET=${WS_TARGET:-/var/tmp/nhs-home-studio-review-target}
+GUI_TARGET=${GUI_TARGET:-/var/tmp/nhs-gui-target}
+WS_TARGET=${WS_TARGET:-/var/tmp/nhs-target}
 # The accepted evidence was produced with 1.98; a floating stable changes lints
 # without changing the code. CI pins the version and passes it here; local runs
 # keep using the stable channel.
