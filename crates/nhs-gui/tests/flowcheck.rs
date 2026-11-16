@@ -67,7 +67,7 @@ fn flow_check_runs_the_whole_chain_in_isolation() -> Result<(), Box<dyn Error>> 
         [
             "discover",
             "search",
-            "select",
+            "add",
             "plan",
             "review",
             "validate-start",

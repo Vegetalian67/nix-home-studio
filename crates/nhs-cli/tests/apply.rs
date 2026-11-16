@@ -458,3 +458,47 @@ fn an_unknown_subcommand_prints_usage() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("usage:"), "{}", stderr(&output));
 }
+
+// ---------------------------------------------------------------------------
+// M7 (hm) WP3.2: the CLI keeps Replace semantics for `--set`
+// ---------------------------------------------------------------------------
+
+/// `--set` is the complete settings selection: a value it does not name is
+/// dropped, exactly as before the GUI gained `KeepExisting`.
+#[test]
+fn set_still_replaces_the_whole_settings_block() {
+    let fixture = Fixture::new();
+    let sidecar = concat!(
+        "# Managed by nix-home-studio. Edits inside the markers are overwritten.\n",
+        "{ pkgs, ... }:\n{\n",
+        "  # nhs:managed:start\n",
+        "  home.packages = [\n    pkgs.ripgrep\n  ];\n",
+        "  # nhs:managed:end\n\n",
+        "  # nhs:settings:start\n",
+        "  programs.git.enable = true;\n",
+        "  programs.git.userName = \"old\";\n",
+        "  # nhs:settings:end\n}\n",
+    );
+    fs::write(fixture.module(), sidecar).expect("sidecar");
+
+    let output = fixture.run(&[
+        "apply",
+        "--packages",
+        "firefox",
+        "--set",
+        "programs.git.enable=false",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    let module = fs::read_to_string(fixture.module()).expect("module");
+    assert!(
+        module.contains("programs.git.enable = false;"),
+        "the named setting is written:\n{module}"
+    );
+    assert!(
+        !module.contains("programs.git.userName"),
+        "Replace drops a setting the CLI did not name:\n{module}"
+    );
+    assert!(module.contains("pkgs.firefox"), "{module}");
+    assert!(!module.contains("pkgs.ripgrep"), "{module}");
+}

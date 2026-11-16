@@ -88,6 +88,7 @@ fn state_has_a_version_and_no_capabilities_yet() -> Result<(), Box<dyn Error>> {
         );
     }
     assert_eq!(field(&["switch", "available"]), json!(false));
+    assert_eq!(field(&["notices"]), json!([]));
     assert_eq!(field(&["busy"]), Value::Null);
     assert_eq!(field(&["apply", "state"]), json!("idle"));
     assert_eq!(field(&["log", "lines"]), json!([]));
@@ -199,15 +200,18 @@ fn search_select_plan_and_review() -> Result<(), Box<dyn Error>> {
         state.catalog.hits.iter().any(|hit| hit.attr == "firefox"),
         "the curated catalogue must contain firefox"
     );
-    assert_eq!(state.selected, 0);
+    assert!(state.additions.is_empty());
+    assert!(state.removals.is_empty());
+    assert!(state.desired.is_empty());
 
-    let state = service.dispatch(Event::PackageToggled("firefox".to_string()))?;
-    assert_eq!(state.selected, 1);
+    let state = service.dispatch(Event::PackageAdded("firefox".to_string()))?;
+    assert_eq!(state.additions, vec!["firefox".to_string()]);
     assert!(state
         .catalog
         .hits
         .iter()
-        .any(|hit| hit.attr == "firefox" && hit.selected));
+        .any(|hit| hit.attr == "firefox" && hit.added));
+    assert_eq!(state.desired, vec!["firefox".to_string()]);
 
     let state = service.dispatch(Event::PlanRequested)?;
     let plan = state.plan.ok_or("plan must be built")?;
@@ -225,6 +229,63 @@ fn search_select_plan_and_review() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn catalog_pages_match_the_core_search_and_clamp() -> Result<(), Box<dyn Error>> {
+    let (_dir, service, _state) = scratch()?;
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    assert_eq!(state.catalog.total, 0);
+    let state = service.dispatch(Event::PackageAdded("zoxide".to_string()))?;
+    assert_eq!(state.additions, vec!["zoxide".to_string()]);
+
+    let page = |page: usize| {
+        service.dispatch(Event::SearchSubmitted {
+            query: String::new(),
+            filters: nhs_core::catalog::Filters::default(),
+            page,
+            per_page: 20,
+        })
+    };
+    let first = page(1)?;
+    let second = page(2)?;
+    assert_eq!(first.catalog.page, 1);
+    assert_eq!(second.catalog.page, 2);
+    assert!(first.catalog.pages >= 2);
+    assert_eq!(first.catalog.per_page, 20);
+    assert_eq!(second.catalog.hits.len(), 20);
+    assert_eq!(second.additions, vec!["zoxide".to_string()]);
+    assert!(second.removals.is_empty());
+
+    let catalog = nhs_core::catalog::Catalog::builtin()?;
+    let host =
+        nhs_core::catalog::HostPlatform::from_os_arch(std::env::consts::OS, std::env::consts::ARCH);
+    let direct = nhs_core::catalog::search(
+        &catalog,
+        "",
+        &nhs_core::catalog::Filters::default(),
+        &host,
+        2,
+        20,
+    );
+    assert_eq!(
+        second
+            .catalog
+            .hits
+            .iter()
+            .map(|hit| hit.attr.as_str())
+            .collect::<Vec<_>>(),
+        direct
+            .hits
+            .iter()
+            .map(|hit| hit.entry.attr.as_str())
+            .collect::<Vec<_>>(),
+        "the bridge must expose the same page as the core search"
+    );
+
+    let clamped = page(9_999)?;
+    assert_eq!(clamped.catalog.page, clamped.catalog.pages);
+    Ok(())
+}
+
+#[test]
 fn a_search_without_matches_is_not_an_error() -> Result<(), Box<dyn Error>> {
     let (_dir, service, _state) = scratch()?;
     service.dispatch(Event::DiscoverRequested)?;
@@ -236,5 +297,229 @@ fn a_search_without_matches_is_not_an_error() -> Result<(), Box<dyn Error>> {
     })?;
     assert!(state.catalog.searched);
     assert!(state.catalog.hits.is_empty());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M7 (hm) WP3.1: read-only managed inventory through the service
+// ---------------------------------------------------------------------------
+
+const VALID_SIDECAR: &str =
+    "# Managed by nix-home-studio. Edits inside the markers are overwritten.\n\
+{ pkgs, ... }:\n\
+{\n\
+\x20 # nhs:managed:start\n\
+\x20 home.packages = [\n\
+\x20   pkgs.ripgrep\n\
+\x20   pkgs.firefox\n\
+\x20 ];\n\
+\x20 # nhs:managed:end\n\
+\n\
+\x20 # nhs:settings:start\n\
+\x20 # nhs:settings:end\n\
+}\n";
+
+fn write_main(path: &Path, imports: &str) -> Result<(), Box<dyn Error>> {
+    fs::write(
+        path,
+        format!("{{ pkgs, ... }}:\n{{\n  imports = [ {imports} ];\n}}\n"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn inventory_reports_valid_absent_and_invalid_without_writing() -> Result<(), Box<dyn Error>> {
+    let (dir, service, _state) = scratch()?;
+    let config = dir.path().join("home/.config/home-manager");
+    let main = config.join("home.nix");
+    let module = config.join("modules/nhs-packages.nix");
+
+    // Absent: an editable layout with no sidecar. Not the same as invalid.
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let inventory = state
+        .inventory
+        .ok_or("an editable layout reports a state")?;
+    assert_eq!(inventory.state, "absent");
+    assert!(inventory.packages.is_empty());
+    assert!(
+        !module.exists(),
+        "the inventory read must not create the sidecar"
+    );
+
+    // Valid: the sidecar exists and the main file imports it.
+    fs::create_dir_all(config.join("modules"))?;
+    fs::write(&module, VALID_SIDECAR)?;
+    write_main(&main, "./modules/nhs-packages.nix")?;
+    let main_before = fs::read(&main)?;
+    let module_before = fs::read(&module)?;
+
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let inventory = state.inventory.ok_or("inventory missing")?;
+    assert_eq!(inventory.state, "valid");
+    assert_eq!(inventory.packages, vec!["firefox", "ripgrep"]);
+    assert!(inventory.detail.is_none());
+    assert_eq!(
+        fs::read(&main)?,
+        main_before,
+        "the read touched the main file"
+    );
+    assert_eq!(
+        fs::read(&module)?,
+        module_before,
+        "the read touched the sidecar"
+    );
+
+    // Duplicate attribute: invalid, not silently de-duplicated.
+    fs::write(
+        &module,
+        VALID_SIDECAR.replace("    pkgs.ripgrep\n", "    pkgs.firefox\n"),
+    )?;
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let inventory = state.inventory.ok_or("inventory missing")?;
+    assert_eq!(inventory.state, "invalid");
+    let detail = inventory
+        .detail
+        .ok_or("invalid carries the engine reason")?;
+    assert!(detail.contains("appears twice"), "{detail}");
+
+    // Exists but not imported: invalid, because it is not part of the config.
+    fs::write(&module, VALID_SIDECAR)?;
+    write_main(&main, "")?;
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let inventory = state.inventory.ok_or("inventory missing")?;
+    assert_eq!(inventory.state, "invalid");
+    let detail = inventory
+        .detail
+        .ok_or("invalid carries the engine reason")?;
+    assert!(detail.contains("does not import"), "{detail}");
+
+    // Unreadable as UTF-8: invalid, never absent.
+    fs::write(&module, [0xff_u8, 0xfe, 0xfd])?;
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let inventory = state.inventory.ok_or("inventory missing")?;
+    assert_eq!(inventory.state, "invalid");
+    let detail = inventory
+        .detail
+        .ok_or("invalid carries the engine reason")?;
+    assert!(detail.contains("cannot read"), "{detail}");
+    Ok(())
+}
+
+#[test]
+fn a_non_editable_layout_has_no_inventory() -> Result<(), Box<dyn Error>> {
+    let (dir, service, _state) = scratch()?;
+    fs::remove_file(dir.path().join("home/.config/home-manager/home.nix"))?;
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let discovery = state.discovery.as_ref().ok_or("discovery")?;
+    assert!(!discovery.editable);
+    assert!(
+        state.inventory.is_none(),
+        "a layout NHS may not edit must not be presented as an absent sidecar"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M7 (hm) WP3.2: explicit add and remove through the bridge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explicit_add_and_remove_are_separate_sets() -> Result<(), Box<dyn Error>> {
+    let (_dir, service, _state) = scratch()?;
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    assert_eq!(
+        state.inventory.as_ref().map(|inventory| inventory.state),
+        Some("absent")
+    );
+
+    let state = service.dispatch(Event::PackageAdded("firefox".to_string()))?;
+    assert_eq!(state.additions, vec!["firefox".to_string()]);
+    assert!(state.removals.is_empty());
+    assert_eq!(state.desired, vec!["firefox".to_string()]);
+
+    let state = service.dispatch(Event::SearchSubmitted {
+        query: "firefox".to_string(),
+        filters: nhs_core::catalog::Filters::default(),
+        page: 1,
+        per_page: 20,
+    })?;
+    assert!(
+        state
+            .notices
+            .iter()
+            .any(|notice| notice.code == "already_added" && notice.attr == "firefox"),
+        "the bridge must carry the notice code: {:?}",
+        state.notices
+    );
+
+    // Removing an addition cancels it; it was never a managed removal.
+    let state = service.dispatch(Event::PackageRemoved("firefox".to_string()))?;
+    assert!(state.additions.is_empty());
+    assert!(state.removals.is_empty());
+    assert!(state.desired.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_valid_inventory_accepts_removal_and_restore() -> Result<(), Box<dyn Error>> {
+    let (dir, service, _state) = scratch()?;
+    let config = dir.path().join("home/.config/home-manager");
+    fs::create_dir_all(config.join("modules"))?;
+    fs::write(config.join("modules/nhs-packages.nix"), VALID_SIDECAR)?;
+    write_main(&config.join("home.nix"), "./modules/nhs-packages.nix")?;
+
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    let inventory = state.inventory.ok_or("inventory missing")?;
+    assert_eq!(inventory.state, "valid");
+    assert_eq!(inventory.packages, vec!["firefox", "ripgrep"]);
+    assert_eq!(state.desired, vec!["firefox", "ripgrep"]);
+
+    let state = service.dispatch(Event::PackageRemoved("firefox".to_string()))?;
+    assert_eq!(state.removals, vec!["firefox".to_string()]);
+    assert_eq!(state.desired, vec!["ripgrep".to_string()]);
+
+    // Restore is the same add event: it cancels the removal.
+    let state = service.dispatch(Event::PackageAdded("firefox".to_string()))?;
+    assert!(state.removals.is_empty());
+    assert!(state.additions.is_empty());
+    assert_eq!(state.desired, vec!["firefox", "ripgrep"]);
+    Ok(())
+}
+
+#[test]
+fn an_invalid_inventory_blocks_add_remove_and_plan() -> Result<(), Box<dyn Error>> {
+    let (dir, service, _state) = scratch()?;
+    let config = dir.path().join("home/.config/home-manager");
+    fs::create_dir_all(config.join("modules"))?;
+    // The sidecar exists but the main file does not import it: fail closed.
+    fs::write(config.join("modules/nhs-packages.nix"), VALID_SIDECAR)?;
+
+    let state = service.dispatch(Event::DiscoverRequested)?;
+    assert_eq!(
+        state.inventory.as_ref().map(|inventory| inventory.state),
+        Some("invalid")
+    );
+
+    for event in [
+        Event::PackageAdded("firefox".to_string()),
+        Event::PackageRemoved("firefox".to_string()),
+        Event::PlanRequested,
+    ] {
+        let error = service
+            .dispatch(event)
+            .err()
+            .ok_or("an invalid inventory refuses every package operation")?;
+        assert_eq!(error.code, "refused", "{}", error.message);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("inventory_invalid"),
+            "the refusal names the inventory, not a generic failure"
+        );
+    }
+
+    assert!(
+        config.join("modules/nhs-packages.nix").exists(),
+        "a refusal must not touch or delete the sidecar"
+    );
     Ok(())
 }

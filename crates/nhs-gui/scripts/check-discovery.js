@@ -11,10 +11,12 @@ sandbox.__setLang("en");
 
 function base(discovery) {
   return {
-    version: 3,
+    version: sandbox.__stateVersion,
     app: { name: "Nix Home Studio", version: "0.1.0", identifier: "dev.local.nhs.studio" },
     step: "discover",
-    selected: 0,
+    additions: [],
+    removals: [],
+    desired: [],
     reviewed: false,
     busy: null,
     capabilities: { catalog: true, plan: true, validate: true, apply: true },
@@ -65,6 +67,26 @@ for (const [kind, phrase] of cases) {
   if (!text.includes(phrase)) {
     fail(`${kind}: explanation missing ${JSON.stringify(phrase)} in ${JSON.stringify(text.slice(0, 160))}`);
   }
+}
+
+const flake = render({
+  kind: "flake-home",
+  editable: true,
+  root: "/home/t/dotfiles",
+  main_file: "/home/t/dotfiles/home.nix",
+  flake_attr: "tester",
+  flake_references_home_nix: true,
+  generations: 0,
+  reason: null,
+  current_generation: null,
+  current_generation_link: null,
+});
+for (const phrase of [
+  "homeConfigurations attribute: tester",
+  "flake.nix references home.nix: yes",
+  "belongs to M8 Flake Foundation",
+]) {
+  if (!flake.includes(phrase)) fail(`flake assessment missing ${JSON.stringify(phrase)}`);
 }
 
 const reason = "config_home_flake and config_home_classic were both accepted";

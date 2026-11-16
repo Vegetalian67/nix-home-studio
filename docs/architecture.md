@@ -143,7 +143,7 @@ Rules:
 
 | Path | Owner | App may |
 | --- | --- | --- |
-| `~/.config/nix-home-studio/modules/nhs-packages.nix` (or layout-appropriate root) | **App** | Create, rewrite wholesale (with token-stream guard) |
+| `<layout root>/modules/nhs-packages.nix` (e.g. `~/.config/home-manager/modules/nhs-packages.nix`; the default is resolved by `flow`, not by a global path) | **App** | Create, rewrite wholesale (with the shape guard in §4.2) |
 | user's `home.nix` / `flake.nix` | **User** | Insert **one** import line, with diff + backup + hash guard. Never rewrite (D3) |
 | `~/.local/state/nix-home-studio/` (state, backups, snapshots) | App | Free |
 | Nix store / profiles | Nix | Only via explicit `build`/`switch`/`rollback` — **never** `nixos-rebuild`, never `sudo` (D2) |
@@ -188,8 +188,34 @@ The generated module is the only file we regenerate. This is NixBox's shape (aud
 
 - Marker blocks are the only regions parsed and rewritten.
 - **Rewrite guard — approved deviation (2026-10-26):** before rewriting, the block's content must parse into exactly the shape the generator emits — one binding, `home.packages = [ pkgs.<attr> … ];`, every element a plain `pkgs.` select. The check is on **every direct entry** of the block, not on the entries that happen to be bindings: `inherit (pkgs) hello;` is a legal sibling of a binding and is refused by name and line rather than dropped. Anything else (an extra binding, a string element, `lib.optional …`, an expression carrying a comment) is likewise refused with its location and the file is left untouched. This replaces the originally planned token-stream `signature()` comparison: for the grammar this application emits it is strictly stricter (a signature normalises trivia and would admit token-identical but differently shaped content), and it can name what is wrong instead of reporting a hash mismatch.
-- **Ownership inside the markers.** Content the generator could itself have produced is *replaced*, not merged: without stored state a stale selection and a hand-added line are indistinguishable, so each block is regenerated from the selection. That is not a silent deletion — the removal is in the diff the user reviews before applying. What the guard refuses is content it could not re-emit (a computed element, a non-scalar value, an interior comment), because overwriting *that* destroys information no diff can restore.
+- **Ownership inside the markers.** Content the generator could itself have produced is *replaced*, not merged: each block is regenerated from the desired set the plan is built from (§4.2.1), and the removal is visible in the diff the user reviews before applying. What the guard refuses is content it could not re-emit (a computed element, a non-scalar value, an interior comment), because overwriting *that* destroys information no diff can restore.
 - Hard-coded tabs/spaces are forbidden: indentation is inherited from the file on first write and remembered afterwards.
+
+### 4.2.1 Reading ownership back (M7-hm WP3)
+
+The managed block is the only record of which packages NHS owns. A plan built
+from "whatever is checked in this session" would delete every package the user
+did not search for, so the block is read back before planning:
+
+| Inventory state | Meaning |
+| --- | --- |
+| `Valid { packages }` | The default sidecar path exists, parses into the guarded shape, repeats no attribute, and the main file confirms the import as NHS writes it |
+| `Absent` | The default sidecar path does not exist on an editable layout |
+| `Invalid { detail }` | The file exists but is unreadable, non-UTF-8, unparsable, has a marker/shape/comment/duplicate problem, or its import cannot be confirmed |
+
+`Absent` and `Invalid` are different states. `Invalid` is fail-closed: no add,
+remove or plan until the file is repaired outside the application; recovery is
+only a later successful re-read. Import confirmation matters because a stale,
+unimported sidecar would activate on the next add.
+
+`DesiredPackages = (Valid.packages − ExplicitRemovals) ∪ ExplicitAdditions`,
+compared by exact attribute only. Removing every package writes
+`home.packages = [ ];` and keeps the file and the import; it never deletes them.
+
+A block the session did not edit is not regenerated. The GUI has no settings
+editor, so its package plans pass `SettingsMode::KeepExisting` and the settings
+interior is copied through unchanged (after the same guard); `Replace` stays for
+callers that edit settings (the CLI `--set` path).
 
 ### 4.3 Core data types
 

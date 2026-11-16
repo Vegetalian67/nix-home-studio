@@ -15,13 +15,50 @@
 )]
 
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nhs_adapter::Session;
-use nhs_app::{App, ApplyResult, ApplyState, Event, Intent, RefusalCode, Step};
+use nhs_app::{
+    App, ApplyResult, ApplyState, Event, GenerationCrossCheck, Intent, PlanFailureKind,
+    RefusalCode, Step,
+};
 use nhs_core::catalog::Filters;
-use nhs_core::flow::Selection;
-use nhs_core::SettingValue;
+use nhs_core::proc::{CancelToken, CommandSpec, Outcome, Program, RunError, Runner, Stream};
+
+struct FakeRunner {
+    stdout: String,
+    success: bool,
+}
+
+impl Runner for FakeRunner {
+    fn run(
+        &self,
+        spec: &CommandSpec,
+        _cancel: &CancelToken,
+        _sink: &mut dyn FnMut(Stream, &str),
+    ) -> Result<Outcome, RunError> {
+        assert_eq!(spec.program, Program::HomeManager);
+        assert!(spec.args.is_empty(), "the approved call has no arguments");
+        assert!(spec.timeout <= Duration::from_secs(10));
+        Ok(Outcome {
+            status: std::process::ExitStatus::from_raw(if self.success { 0 } else { 1 }),
+            cancelled: false,
+            timed_out: false,
+            stdout: self.stdout.clone(),
+            stderr: String::new(),
+            truncated: false,
+        })
+    }
+}
+
+fn history_event(session: &Session, stdout: &str) -> Event {
+    session.history_with_runner(&FakeRunner {
+        stdout: stdout.to_string(),
+        success: true,
+    })
+}
 
 struct Fixture {
     home: PathBuf,
@@ -120,10 +157,24 @@ fn validate(app: &mut App, session: &Session) -> nhs_app::ApplyState {
     app.apply().clone()
 }
 
-fn selection(packages: &[&str]) -> Selection {
-    Selection {
-        packages: packages.iter().map(|name| (*name).to_string()).collect(),
-        settings: Vec::new(),
+/// Load the inventory the way the service does after discovery.
+fn load_inventory(app: &mut App, session: &Session) {
+    let response = app.handle(session.inventory());
+    assert!(
+        response.refusal.is_none(),
+        "the inventory read must be accepted"
+    );
+}
+
+/// Request a plan and perform the adapter's half, exactly as `Service` does.
+fn plan_event(app: &mut App, session: &Session) -> Event {
+    match app.handle(Event::PlanRequested).intents.first() {
+        Some(Intent::BuildPlan {
+            revision,
+            additions,
+            removals,
+        }) => session.plan(*revision, additions, removals),
+        other => panic!("expected BuildPlan, got {other:?}"),
     }
 }
 
@@ -145,10 +196,11 @@ fn discover_reports_the_layout_and_the_state_directory() {
     }
 
     // History is empty on a fresh state directory, and says so rather than failing.
-    match session.history() {
+    match history_event(&session, "") {
         Event::HistoryLoaded {
             generations,
             snapshots,
+            ..
         } => {
             assert!(
                 generations.is_empty(),
@@ -182,15 +234,12 @@ fn plan_then_apply_writes_the_two_files_and_records_a_snapshot() {
     let mut app = App::new();
 
     app.handle(session.discover());
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    load_inventory(&mut app, &session);
+    app.handle(Event::PackageAdded("firefox".to_string()));
 
-    // The app decides to plan and hands back an intent.
-    let response = app.handle(Event::PlanRequested);
-    let revision = match response.intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
-        other => panic!("expected BuildPlan, got {other:?}"),
-    };
-    let event = session.plan(&selection(&["firefox"]), revision);
+    // The app decides to plan and hands back an intent carrying only the
+    // explicit sets; the adapter re-reads the sidecar itself.
+    let event = plan_event(&mut app, &session);
     match &event {
         Event::PlanBuilt { plan, .. } => assert_eq!(plan.changes.len(), 2),
         other => panic!("expected PlanBuilt, got {other:?}"),
@@ -233,7 +282,7 @@ fn plan_then_apply_writes_the_two_files_and_records_a_snapshot() {
     );
 
     // And the snapshot shows up in history, applied.
-    match session.history() {
+    match history_event(&session, "") {
         Event::HistoryLoaded { snapshots, .. } => {
             assert_eq!(snapshots.len(), 1);
             assert_eq!(snapshots[0].outcome, "applied");
@@ -243,20 +292,79 @@ fn plan_then_apply_writes_the_two_files_and_records_a_snapshot() {
     }
 }
 
-/// A second plan for the same selection is a no-op: the files already match.
+/// A successful apply re-reads the inventory, clears both explicit sets and
+/// makes a second plan without a new explicit operation impossible.
 #[test]
-fn a_second_plan_after_apply_has_nothing_to_do() {
+fn apply_is_consumed_and_a_changed_selection_can_be_applied_again() {
     let fixture = Fixture::classic();
     let session = session_with_fake(&fixture);
     let mut app = App::new();
     app.handle(session.discover());
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    load_inventory(&mut app, &session);
+    app.handle(Event::PackageAdded("firefox".to_string()));
 
-    let revision = match app.handle(Event::PlanRequested).intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
-        other => panic!("expected BuildPlan, got {other:?}"),
+    let event = plan_event(&mut app, &session);
+    app.handle(event);
+    validate(&mut app, &session);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let revision = match app.handle(Event::ApplyConfirmed).intents.first() {
+        Some(Intent::Apply { revision }) => *revision,
+        other => panic!("expected Apply, got {other:?}"),
     };
-    app.handle(session.plan(&selection(&["firefox"]), revision));
+    app.handle(session.apply(revision));
+    assert!(matches!(app.apply(), ApplyState::Applied { .. }));
+
+    // The same revision is already written: the gate names that, not NoPlan.
+    assert_eq!(
+        app.apply_readiness(),
+        Err(RefusalCode::AlreadyApplied),
+        "a second apply of the same revision must be refused"
+    );
+    let refused = app.handle(Event::ConfirmationRequested);
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::AlreadyApplied)
+    );
+    assert!(refused.intents.is_empty());
+
+    // A changed selection is a new revision and can be applied again.
+    app.handle(Event::PackageAdded("zoxide".to_string()));
+    let event = plan_event(&mut app, &session);
+    app.handle(event);
+    validate(&mut app, &session);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let revision = match app.handle(Event::ApplyConfirmed).intents.first() {
+        Some(Intent::Apply { revision }) => *revision,
+        other => panic!("expected a second Apply, got {other:?}"),
+    };
+    app.handle(session.apply(revision));
+    assert!(matches!(app.apply(), ApplyState::Applied { .. }));
+
+    match history_event(&session, "") {
+        Event::HistoryLoaded { snapshots, .. } => {
+            assert_eq!(
+                snapshots.len(),
+                2,
+                "both applies are recorded: {snapshots:?}"
+            );
+        }
+        other => panic!("expected HistoryLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn after_apply_the_sets_are_cleared_and_a_plan_needs_a_new_change() {
+    let fixture = Fixture::classic();
+    let session = session_with_fake(&fixture);
+    let mut app = App::new();
+    app.handle(session.discover());
+    load_inventory(&mut app, &session);
+    app.handle(Event::PackageAdded("firefox".to_string()));
+
+    let planned = plan_event(&mut app, &session);
+    app.handle(planned);
     validate(&mut app, &session);
     app.handle(Event::DiffReviewed);
     app.handle(Event::ConfirmationRequested);
@@ -266,26 +374,32 @@ fn a_second_plan_after_apply_has_nothing_to_do() {
     };
     app.handle(session.apply(revision));
 
-    // Same selection again.
-    app.handle(Event::PackageToggled("firefox".to_string()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
-    let revision = match app.handle(Event::PlanRequested).intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
-        other => panic!("expected BuildPlan, got {other:?}"),
-    };
-    let event = session.plan(&selection(&["firefox"]), revision);
-    match &event {
-        Event::PlanBuilt { plan, .. } => assert!(plan.is_empty(), "nothing would change"),
-        other => panic!("expected PlanBuilt, got {other:?}"),
-    }
+    assert!(
+        app.additions().is_empty() && app.removals().is_empty(),
+        "a successful apply consumes the explicit sets"
+    );
+    assert_eq!(
+        app.managed_packages(),
+        ["firefox".to_string()],
+        "the applied file was re-read"
+    );
+    assert_eq!(
+        app.handle(Event::PlanRequested)
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::EmptySelection),
+        "nothing explicit is left to plan"
+    );
 }
 
 #[test]
 fn a_layout_with_nothing_to_edit_fails_with_a_reason() {
     let fixture = Fixture::profile_only();
     let session = fixture.session();
-    match session.plan(&selection(&["firefox"]), 1) {
-        Event::PlanFailed { revision, message } => {
+    match session.plan(1, &["firefox".to_string()], &[]) {
+        Event::PlanFailed {
+            revision, message, ..
+        } => {
             assert_eq!(revision, 1);
             assert!(message.contains("profile-only"), "{message}");
         }
@@ -295,24 +409,41 @@ fn a_layout_with_nothing_to_edit_fails_with_a_reason() {
     // The app therefore never reaches a state where apply is possible.
     let mut app = App::new();
     app.handle(session.discover());
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    app.handle(Event::PackageAdded("firefox".to_string()));
     assert_eq!(app.apply_readiness(), Err(RefusalCode::LayoutNotEditable));
 }
 
-/// Settings flow through the same path as packages.
+/// A package-only plan preserves the settings block and can remove the last
+/// managed package without deleting the sidecar file or the import line.
 #[test]
-fn settings_reach_the_plan() {
+fn a_package_plan_preserves_settings_and_removes_the_last_package() {
     let fixture = Fixture::classic();
+    let config = fixture.config();
+    fs::create_dir_all(config.join("modules")).expect("modules");
+    let sidecar = concat!(
+        "# Managed by nix-home-studio. Edits inside the markers are overwritten.\n",
+        "{ pkgs, ... }:\n{\n",
+        "  # nhs:managed:start\n",
+        "  home.packages = [\n    pkgs.firefox\n  ];\n",
+        "  # nhs:managed:end\n\n",
+        "  # nhs:settings:start\n",
+        "  programs.git.enable = true;\n",
+        "  # nhs:settings:end\n}\n",
+    );
+    fs::write(config.join("modules/nhs-packages.nix"), sidecar).expect("sidecar");
+    fs::write(
+        config.join("home.nix"),
+        "{ pkgs, ... }:\n{\n  imports = [ ./modules/nhs-packages.nix ];\n  home.stateVersion = \"24.05\";\n}\n",
+    )
+    .expect("home.nix");
+
     let session = fixture.session();
-    let selection = Selection {
-        packages: Vec::new(),
-        settings: vec![nhs_core::Setting {
-            path: "programs.git.enable".to_string(),
-            value: SettingValue::Bool(true),
-            scope: nhs_core::Scope::Home,
-        }],
-    };
-    match session.plan(&selection, 7) {
+    let mut app = App::new();
+    app.handle(session.discover());
+    load_inventory(&mut app, &session);
+    app.handle(Event::PackageRemoved("firefox".to_string()));
+
+    match plan_event(&mut app, &session) {
         Event::PlanBuilt { plan, .. } => {
             let module = plan
                 .changes
@@ -320,13 +451,24 @@ fn settings_reach_the_plan() {
                 .find(|change| change.path.ends_with("nhs-packages.nix"))
                 .expect("module change");
             assert!(
-                module.new_text.contains("programs.git.enable = true;"),
-                "{}",
+                module.new_text.contains("home.packages = [ ];"),
+                "the last package leaves an explicit empty list: {}",
+                module.new_text
+            );
+            assert!(
+                module.new_text.contains("  programs.git.enable = true;\n"),
+                "the settings block is preserved: {}",
                 module.new_text
             );
         }
         other => panic!("expected PlanBuilt, got {other:?}"),
     }
+
+    // The plan edits the existing sidecar; it never deletes it or the import.
+    assert!(
+        config.join("modules/nhs-packages.nix").exists(),
+        "planning writes nothing and the file stays"
+    );
 }
 
 /// The audit host resolves `home-manager` from the store and has none on PATH.
@@ -354,13 +496,10 @@ fn validation_uses_the_store_toolchain_when_path_is_empty() {
 
     let mut app = App::new();
     app.handle(session.discover());
-    app.handle(Event::PackageToggled("firefox".to_string()));
-    let plan_request = app.handle(Event::PlanRequested);
-    let revision = match plan_request.intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
-        other => panic!("expected BuildPlan, got {other:?}"),
-    };
-    app.handle(session.plan(&selection(&["firefox"]), revision));
+    load_inventory(&mut app, &session);
+    app.handle(Event::PackageAdded("firefox".to_string()));
+    let planned = plan_event(&mut app, &session);
+    app.handle(planned);
     app.handle(Event::DiffReviewed);
     let validate_request = app.handle(Event::ValidationRequested);
     let (revision, attempt) = match validate_request.intents.first() {
@@ -391,8 +530,19 @@ fn history_lists_generations_for_a_classic_layout() {
     let _ = home;
 
     let session = fixture.session();
-    match session.history() {
-        Event::HistoryLoaded { generations, .. } => {
+    match history_event(&session, "* 3 /nix/store/abc-home-manager-generation\n") {
+        Event::HistoryLoaded {
+            generations,
+            cross_check,
+            ..
+        } => {
+            assert_eq!(
+                cross_check,
+                GenerationCrossCheck::Agree {
+                    ids: vec![3],
+                    current: Some(3)
+                }
+            );
             assert_eq!(generations.len(), 1, "the generation is listed");
             assert_eq!(generations.first().and_then(|g| g.id), Some(3));
             assert!(
@@ -433,11 +583,160 @@ fn history_lists_generations_for_a_flake_layout() {
         other => panic!("expected Discovered, got {other:?}"),
     }
 
-    match session.history() {
-        Event::HistoryLoaded { generations, .. } => {
+    match history_event(&session, "* 3 /nix/store/abc-home-manager-generation\n") {
+        Event::HistoryLoaded {
+            generations,
+            cross_check,
+            ..
+        } => {
+            assert_eq!(
+                cross_check,
+                GenerationCrossCheck::Agree {
+                    ids: vec![3],
+                    current: Some(3)
+                }
+            );
             assert_eq!(generations.len(), 1);
             assert!(generations.first().is_some_and(|g| g.current));
         }
         other => panic!("expected HistoryLoaded, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M7 (hm) WP3.2: the plan is built from a fresh inventory
+// ---------------------------------------------------------------------------
+
+/// Write a supported sidecar and a main file that imports it.
+fn write_managed_sidecar(fixture: &Fixture, packages: &[&str], imported: bool) {
+    let config = fixture.config();
+    fs::create_dir_all(config.join("modules")).expect("modules");
+    let mut sidecar = String::from(
+        "# Managed by nix-home-studio. Edits inside the markers are overwritten.\n\
+         { pkgs, ... }:\n{\n\
+         \x20 # nhs:managed:start\n",
+    );
+    if packages.is_empty() {
+        sidecar.push_str("  home.packages = [ ];\n");
+    } else {
+        sidecar.push_str("  home.packages = [\n");
+        for package in packages {
+            sidecar.push_str(&format!("    pkgs.{package}\n"));
+        }
+        sidecar.push_str("  ];\n");
+    }
+    sidecar.push_str(
+        "  # nhs:managed:end\n\n\
+         \x20 # nhs:settings:start\n\
+         \x20 # nhs:settings:end\n}\n",
+    );
+    fs::write(config.join("modules/nhs-packages.nix"), sidecar).expect("sidecar");
+    let imports = if imported {
+        "[ ./modules/nhs-packages.nix ]"
+    } else {
+        "[ ]"
+    };
+    fs::write(
+        config.join("home.nix"),
+        format!("{{ pkgs, ... }}:\n{{\n  imports = {imports};\n}}\n"),
+    )
+    .expect("home.nix");
+}
+
+#[test]
+fn history_marks_the_engine_unavailable_when_the_cross_check_fails() {
+    let fixture = Fixture::profile_only();
+    let session = fixture.session();
+    let event = session.history_with_runner(&FakeRunner {
+        stdout: String::new(),
+        success: false,
+    });
+    match event {
+        Event::HistoryLoaded { cross_check, .. } => match cross_check {
+            GenerationCrossCheck::Unavailable { .. } => {}
+            other => panic!("expected unavailable, got {other:?}"),
+        },
+        other => panic!("expected HistoryLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_plan_refuses_a_removal_the_fresh_inventory_no_longer_lists() {
+    let fixture = Fixture::classic();
+    write_managed_sidecar(&fixture, &["ripgrep"], true);
+    let session = fixture.session();
+
+    match session.plan(3, &[], &["firefox".to_string()]) {
+        Event::PlanFailed {
+            revision,
+            kind,
+            inventory: Some(nhs_core::Inventory::Valid(block)),
+            ..
+        } => {
+            assert_eq!(revision, 3);
+            assert_eq!(kind, PlanFailureKind::InventoryChanged);
+            assert_eq!(
+                block.packages,
+                vec!["ripgrep"],
+                "the fresh read is reported"
+            );
+        }
+        other => panic!("expected InventoryChanged with the fresh block, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_plan_refuses_when_the_fresh_inventory_is_invalid() {
+    let fixture = Fixture::classic();
+    write_managed_sidecar(&fixture, &["firefox"], false);
+    let session = fixture.session();
+
+    match session.plan(4, &["ripgrep".to_string()], &[]) {
+        Event::PlanFailed {
+            revision,
+            kind,
+            inventory: Some(nhs_core::Inventory::Invalid(problem)),
+            ..
+        } => {
+            assert_eq!(revision, 4);
+            assert_eq!(kind, PlanFailureKind::InventoryInvalid);
+            assert!(problem.to_string().contains("does not import"), "{problem}");
+        }
+        other => panic!("expected InventoryInvalid, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_plan_uses_the_fresh_inventory_not_a_stale_snapshot() {
+    let fixture = Fixture::classic();
+    write_managed_sidecar(&fixture, &["ripgrep", "firefox"], true);
+    let session = fixture.session();
+
+    // The caller only names the explicit sets; the managed list comes from the
+    // file read inside this operation.
+    match session.plan(1, &["zoxide".to_string()], &["ripgrep".to_string()]) {
+        Event::PlanBuilt { plan, .. } => {
+            let module = plan
+                .changes
+                .iter()
+                .find(|change| change.path.ends_with("nhs-packages.nix"))
+                .expect("module change");
+            assert!(
+                module.new_text.contains("pkgs.firefox"),
+                "{}",
+                module.new_text
+            );
+            assert!(
+                module.new_text.contains("pkgs.zoxide"),
+                "{}",
+                module.new_text
+            );
+            assert!(
+                !module.new_text.contains("pkgs.ripgrep"),
+                "the fresh removal applies:\n{}",
+                module.new_text
+            );
+        }
+        other => panic!("expected PlanBuilt, got {other:?}"),
     }
 }

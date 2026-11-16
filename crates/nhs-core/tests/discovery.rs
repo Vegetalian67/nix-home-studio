@@ -33,6 +33,7 @@ fn discovery_finds_flake_home_configuration() {
         other => panic!("expected FlakeHome, got {other:?}"),
     }
 
+    assert_eq!(discovery.flake_references_home_nix, Some(false));
     assert!(discovery
         .attempts
         .iter()

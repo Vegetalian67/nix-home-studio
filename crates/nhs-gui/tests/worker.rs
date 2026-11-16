@@ -94,7 +94,7 @@ fn drive_to_plan(service: &Service) -> Result<(), Box<dyn Error>> {
         page: 1,
         per_page: 20,
     })?;
-    service.dispatch(Event::PackageToggled("firefox".to_string()))?;
+    service.dispatch(Event::PackageAdded("firefox".to_string()))?;
     service.dispatch(Event::PlanRequested)?;
     service.dispatch(Event::DiffReviewed)?;
     Ok(())
@@ -359,7 +359,7 @@ fn a_failed_worker_start_leaves_no_stuck_job() -> Result<(), Box<dyn Error>> {
         page: 1,
         per_page: 20,
     })?;
-    service.dispatch(Event::PackageToggled("firefox".to_string()))?;
+    service.dispatch(Event::PackageAdded("firefox".to_string()))?;
     service.dispatch(Event::PlanRequested)?;
     service.dispatch(Event::DiffReviewed)?;
     service.dispatch(Event::ValidationRequested)?;
@@ -479,6 +479,8 @@ fn a_second_apply_is_refused_and_history_lists_one_snapshot() -> Result<(), Box<
         .err()
         .ok_or("the state machine must refuse a second confirmation")?;
     assert_eq!(refused.code, "refused");
+    // A successful apply consumes the plan and the explicit sets; the
+    // `applied_current` flag keeps the same revision named as already applied.
     assert_eq!(refused.detail.as_deref(), Some("already_applied"));
     let state = fixture.service.snapshot()?;
     assert_eq!(state.apply.state, "applied", "the first result stands");

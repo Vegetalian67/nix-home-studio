@@ -55,12 +55,15 @@ pub use discovery::{detect, Discovery, DiscoveryAttempt, GenerationLink, Layout}
 pub use edit::hash::Sha256;
 pub use edit::{Applied, ChangeKind, EditEngine, EditError, FileChange, Plan, StateLayout};
 pub use env::EnvView;
-pub use flow::{prepare, PrepareError, Prepared, Selection};
+pub use flow::{
+    desired_packages, inventory, prepare, sidecar, DesiredSetError, PrepareError, Prepared,
+    Selection, SettingsMode, Sidecar,
+};
 pub use fs::{FsView, MemFs, RealFs, WriteFs};
-pub use import::{inject_sidecar, ImportError, DEFAULT_SIDECAR};
+pub use import::{inject_sidecar, sidecar_imported, ImportError, DEFAULT_SIDECAR};
 pub use module::{
-    check_target, system_only_paths, ModuleError, ModuleSpec, Scope, Setting, SettingValue, Style,
-    Target,
+    check_target, inventory as parse_inventory, system_only_paths, Inventory, InventoryProblem,
+    ManagedBlock, ModuleError, ModuleSpec, Scope, Setting, SettingValue, Style, Target,
 };
 pub use proc::{CommandSpec, Program, Runner};
 pub use revision::{resolve as resolve_source, Resolution, RevisionError, SourceKind};

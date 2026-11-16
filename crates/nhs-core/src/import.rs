@@ -153,6 +153,17 @@ pub fn inject_sidecar(main_text: &str, sidecar: &str) -> Result<String, ImportEr
     finish(main_text, &splice)
 }
 
+/// True when `main_text` already names `sidecar` as a plain import path.
+///
+/// Read-only: the same matcher and the same path normalization as
+/// [`inject_sidecar`] decide the answer, and the text is only compared. An error
+/// means the import cannot be confirmed (computed, string-built, ambiguous,
+/// unparsable); callers that need certainty must treat that as "not imported"
+/// and leave the file alone.
+pub fn sidecar_imported(main_text: &str, sidecar: &str) -> Result<bool, ImportError> {
+    inject_sidecar(main_text, sidecar).map(|with_import| with_import == main_text)
+}
+
 /// Resolve the expression a module returns to its attribute set.
 ///
 /// A Home Manager module is `{ … }: <attrset>`; the body may pass through `let …

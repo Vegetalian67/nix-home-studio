@@ -16,6 +16,7 @@ class Node {
     this.style = {};
     this._text = "";
     this.className = "";
+    this.classList = { add() {}, remove() {} };
     this.checked = false;
     this.disabled = false;
     this.value = "";
@@ -70,7 +71,9 @@ class Node {
   }
 
   click() {
-    this.dispatchEvent({ type: "click", preventDefault() {} });
+    const event = { type: "click", preventDefault() {} };
+    if (typeof this.onclick === "function") this.onclick(event);
+    this.dispatchEvent(event);
   }
 
   focus() {
@@ -164,7 +167,8 @@ const sandbox = {
 };
 sandbox.window.addEventListener = () => {};
 
-function load(distDir) {
+function load(distDir, options = {}) {
+  if (options.invoke) sandbox.window.__TAURI__.core.invoke = options.invoke;
   vm.createContext(sandbox);
   for (const file of ["i18n.js", "app.js"]) {
     const source = fs.readFileSync(path.join(distDir, file), "utf8");
@@ -182,6 +186,7 @@ function load(distDir) {
       "globalThis.__setLang = applyLanguage;" +
       "globalThis.__skipToContent = skipToContent;" +
       "globalThis.__boot = boot;" +
+      "globalThis.__stateVersion = STATE_VERSION;" +
       "globalThis.__t = t;",
     sandbox,
   );

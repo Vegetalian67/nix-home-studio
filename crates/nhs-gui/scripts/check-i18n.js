@@ -99,6 +99,11 @@ const switchCodes = armsOf(
   "switch_reason_code",
   /"([a-z_]+)"/g,
 );
+const noticeCodes = armsOf(
+  "crates/nhs-app/src/notice.rs",
+  "code",
+  /Self::[A-Za-z]+ => "([a-z_]+)",/g,
+);
 // Job kinds, used in `busy` errors as `action_<kind>`.
 const bridgeSource = read("crates/nhs-gui/src/bridge.rs");
 const jobKinds = [...bridgeSource.matchAll(/JOB_KINDS: \[&str; \d+\] = \[([^\]]+)\]/g)]
@@ -123,14 +128,16 @@ if (
   refusalCodes.length === 0 ||
   stepKeys.length === 0 ||
   jobKinds.length === 0 ||
-  diagnosisCodes.length === 0
+  diagnosisCodes.length === 0 ||
+  noticeCodes.length === 0
 ) {
   console.error("could not derive the code lists from the Rust sources");
   process.exit(1);
 }
 
-const required = new Set(["discovery_failed_desc"]);
+const required = new Set(["discovery_failed_desc", "notices_heading"]);
 for (const code of refusalCodes) required.add(`readiness_${code}`);
+for (const code of noticeCodes) required.add(`notice_${code}`);
 for (const code of new Set(bridgeCodes)) {
   if (code === "discovery_failed") {
     // Discovery failures render through the dedicated block, not the generic

@@ -9,14 +9,78 @@
 //! Nothing here writes: [`EditEngine::stage`] reads and hashes, and the returned
 //! [`Prepared::plan`] is what a front end shows before anything is committed.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::discovery::Layout;
 use crate::edit::{EditEngine, EditError, Plan, StateLayout};
-use crate::fs::WriteFs;
+use crate::fs::{FsView, WriteFs};
 use crate::import::{inject_sidecar, ImportError};
-use crate::module::{self, ModuleError, ModuleSpec, Setting, Style, Target};
+use crate::module::{
+    self, Inventory, InventoryProblem, ModuleError, ModuleSpec, Setting, Style, Target,
+};
+
+pub use crate::module::SettingsMode;
+
+/// Why a desired set cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesiredSetError {
+    /// An explicit removal names an attribute the fresh inventory does not
+    /// manage. The file changed outside NHS, so the user must re-check instead of
+    /// removing something they did not read.
+    RemovalNotManaged { attr: String },
+}
+
+impl std::fmt::Display for DesiredSetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RemovalNotManaged { attr } => write!(
+                f,
+                "`{attr}` is no longer in the NHS-managed package block, so it cannot be \
+                 removed. Re-check the configuration first"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DesiredSetError {}
+
+/// Build the package set a plan should write, from the fresh managed block and
+/// the two explicit user sets.
+///
+/// `DesiredPackages = (managed − removals) ∪ additions`, compared by exact
+/// attribute string, sorted by byte value and de-duplicated. An addition that is
+/// also managed (for example it appeared externally after the snapshot) collapses
+/// to one copy. A removal outside `managed` is refused: nothing outside the
+/// inventory may be removed.
+///
+/// # Errors
+/// [`DesiredSetError::RemovalNotManaged`] when `removals` is not a subset of
+/// `managed`.
+pub fn desired_packages(
+    managed: &[String],
+    additions: &[String],
+    removals: &[String],
+) -> Result<Vec<String>, DesiredSetError> {
+    let managed_set: BTreeSet<&str> = managed.iter().map(String::as_str).collect();
+    for removal in removals {
+        if !managed_set.contains(removal.as_str()) {
+            return Err(DesiredSetError::RemovalNotManaged {
+                attr: removal.clone(),
+            });
+        }
+    }
+    let mut desired: BTreeSet<String> = managed_set
+        .iter()
+        .filter(|attr| !removals.iter().any(|removal| removal == **attr))
+        .map(|attr| (*attr).to_string())
+        .collect();
+    for addition in additions {
+        desired.insert(addition.clone());
+    }
+    Ok(desired.into_iter().collect())
+}
 
 /// Shown when discovery found no Home Manager configuration. It is a hint, not
 /// an action: nothing here creates a file.
@@ -35,6 +99,10 @@ pub struct Selection {
     /// Package attribute paths, relative to `pkgs`.
     pub packages: Vec<String>,
     pub settings: Vec<Setting>,
+    /// Whether the settings block is rewritten or preserved. Defaults to
+    /// [`SettingsMode::KeepExisting`] because a selection that does not name
+    /// settings must not erase them.
+    pub settings_mode: SettingsMode,
 }
 
 /// Everything a front end needs after planning.
@@ -46,6 +114,92 @@ pub struct Prepared {
     pub module_file: PathBuf,
     pub state_dir: PathBuf,
     pub plan: Plan,
+}
+
+/// Where a layout's sidecar module and its import line live.
+///
+/// One resolver for [`prepare`] and the read-only inventory, so the file a plan
+/// rewrites and the file the window lists cannot drift apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sidecar {
+    pub config_root: PathBuf,
+    pub main_file: PathBuf,
+    pub module_file: PathBuf,
+    /// The literal to put in the main file's `imports` list.
+    pub import_path: String,
+}
+
+/// Resolve the sidecar location for an editable layout.
+///
+/// `module` overrides the default `<config_root>/modules/nhs-packages.nix`.
+pub fn sidecar(layout: &Layout, module: Option<&Path>) -> Result<Sidecar, PrepareError> {
+    let (config_root, main_file) = editable_root(layout)?;
+    let module_file = module.map_or_else(
+        || config_root.join("modules").join("nhs-packages.nix"),
+        Path::to_path_buf,
+    );
+    // The import line is a relative path, so a module outside the tree has no
+    // representable import. Refuse here rather than letting the engine report a
+    // forbidden target later.
+    if !module_file.starts_with(&config_root) {
+        return Err(PrepareError::ModuleOutsideTree {
+            module: module_file.clone(),
+            root: config_root.clone(),
+        });
+    }
+    let import_path =
+        import_path(&main_file, &module_file).ok_or_else(|| PrepareError::ModuleOutsideTree {
+            module: module_file.clone(),
+            root: config_root.clone(),
+        })?;
+    Ok(Sidecar {
+        config_root,
+        main_file,
+        module_file,
+        import_path,
+    })
+}
+
+/// Read a sidecar and report what it says about NHS ownership. Never writes.
+///
+/// `Absent` is "the resolved sidecar path does not exist". `Invalid` is "it
+/// exists but is not a supported managed block, cannot be read, or is not
+/// imported by the main file". A valid block is reported with its attributes
+/// sorted; the caller decides how to display it.
+#[must_use]
+pub fn inventory(fs: &dyn FsView, target: &Sidecar) -> Inventory {
+    if !fs.exists(&target.module_file) {
+        return Inventory::Absent;
+    }
+    let text = match fs.read_to_string(&target.module_file) {
+        Ok(text) => text,
+        Err(error) => {
+            return Inventory::Invalid(InventoryProblem::Unreadable {
+                path: target.module_file.clone(),
+                reason: error.to_string(),
+            })
+        }
+    };
+    let block = match module::inventory(&text) {
+        Ok(block) => block,
+        Err(problem) => return Inventory::Invalid(problem),
+    };
+    let main = match fs.read_to_string(&target.main_file) {
+        Ok(text) => text,
+        Err(error) => {
+            return Inventory::Invalid(InventoryProblem::Unreadable {
+                path: target.main_file.clone(),
+                reason: error.to_string(),
+            })
+        }
+    };
+    match crate::import::sidecar_imported(&main, &target.import_path) {
+        Ok(true) => Inventory::Valid(block),
+        Ok(false) => Inventory::Invalid(InventoryProblem::NotImported),
+        Err(error) => Inventory::Invalid(InventoryProblem::NotSupported {
+            detail: error.to_string(),
+        }),
+    }
 }
 
 /// Why planning did not produce a plan.
@@ -129,25 +283,12 @@ pub fn prepare(
     module: Option<&Path>,
     selection: &Selection,
 ) -> Result<Prepared, PrepareError> {
-    let (config_root, main_file) = editable_root(layout)?;
-    let module_file = module.map_or_else(
-        || config_root.join("modules").join("nhs-packages.nix"),
-        Path::to_path_buf,
-    );
-    // The import line is a relative path, so a module outside the tree has no
-    // representable import. Refuse here rather than letting the engine report a
-    // forbidden target later.
-    if !module_file.starts_with(&config_root) {
-        return Err(PrepareError::ModuleOutsideTree {
-            module: module_file.clone(),
-            root: config_root.clone(),
-        });
-    }
-    let import_path =
-        import_path(&main_file, &module_file).ok_or_else(|| PrepareError::ModuleOutsideTree {
-            module: module_file.clone(),
-            root: config_root.clone(),
-        })?;
+    let Sidecar {
+        config_root,
+        main_file,
+        module_file,
+        import_path,
+    } = sidecar(layout, module)?;
 
     let spec = ModuleSpec {
         packages: selection.packages.clone(),
@@ -170,7 +311,8 @@ pub fn prepare(
     let mut changes = Vec::new();
     if fs.exists(&module_file) {
         let existing = read_text(fs, &module_file)?;
-        let text = module::rewrite(&existing, &spec, target).map_err(PrepareError::Module)?;
+        let text = module::rewrite_with(&existing, &spec, target, selection.settings_mode)
+            .map_err(PrepareError::Module)?;
         changes.push(
             engine
                 .stage(&module_file, &text)

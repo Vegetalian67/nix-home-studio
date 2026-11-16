@@ -143,7 +143,10 @@ impl Flow {
         self.steps.push(json!({
             "step": label,
             "screen": state.step,
-            "selected": state.selected,
+            "additions": state.additions,
+            "removals": state.removals,
+            "desired": state.desired.len(),
+            "inventory": state.inventory.as_ref().map(|inventory| inventory.state),
             "plan_files": state.plan.as_ref().map_or(0, |plan| plan.files.len()),
             "validation": state.validation.as_ref().map(|report| report.success),
             "apply": state.apply.state,
@@ -187,7 +190,7 @@ impl Flow {
                 per_page: 20,
             },
         )?;
-        self.dispatch("select", Event::PackageToggled("firefox".to_string()))?;
+        self.dispatch("add", Event::PackageAdded("firefox".to_string()))?;
         self.dispatch("plan", Event::PlanRequested)?;
         self.dispatch("review", Event::DiffReviewed)?;
         self.dispatch("validate-start", Event::ValidationRequested)?;

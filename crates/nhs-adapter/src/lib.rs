@@ -12,15 +12,19 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
-use nhs_app::{ApplyResult, Event, GenerationSummary, PackageHit, SnapshotSummary};
+use nhs_app::{
+    ApplyResult, Event, GenerationCrossCheck, GenerationSummary, PackageHit, PlanFailureKind,
+    SnapshotSummary,
+};
 use nhs_core::catalog::{self, Catalog, Filters, HostPlatform};
-use nhs_core::discovery::detect;
+use nhs_core::discovery::{detect, GenerationState};
 use nhs_core::edit::{snapshot::SnapshotStore, EditEngine};
 use nhs_core::flow::{self, Prepared, Selection};
-use nhs_core::proc::{CancelToken, RealRunner, Stream};
+use nhs_core::proc::{CancelToken, CommandSpec, Program, RealRunner, Runner, Stream};
 use nhs_core::validation;
-use nhs_core::{EnvView, FsView, RealFs, StateLayout};
+use nhs_core::{EnvView, FsView, Inventory, RealFs, StateLayout};
 
 /// What the five flows need from the machine.
 pub struct Session {
@@ -95,6 +99,29 @@ impl Session {
         Event::Discovered(detect(&RealFs, &self.env))
     }
 
+    /// Read the sidecar's managed block, read-only.
+    ///
+    /// `None` means this layout has no NHS sidecar concept at all (a NixOS flake,
+    /// a profile-only host, an unknown layout): it is not the same fact as an
+    /// absent file, and the window must not offer an inventory for it. Nothing
+    /// here creates, repairs, renames or backs up the file; a broken sidecar is
+    /// reported as `Invalid`.
+    #[must_use]
+    pub fn inventory(&self) -> Event {
+        Event::InventoryRead(self.read_inventory())
+    }
+
+    /// Read the sidecar and the main file's import, or `None` when the layout has
+    /// no editable sidecar. One function so discovery, plan and apply cannot
+    /// disagree about which file ownership is read from.
+    fn read_inventory(&self) -> Option<Inventory> {
+        let discovery = detect(&RealFs, &self.env);
+        // The default path is inside the layout root by construction; a resolver
+        // error can only mean "not editable", which has no inventory.
+        let target = flow::sidecar(&discovery.layout, None).ok()?;
+        Some(flow::inventory(&RealFs, &target))
+    }
+
     /// Search the curated catalogue. Offline, so it never fails on the network.
     #[must_use]
     pub fn search(&self, query: &str, filters: &Filters, page: usize, per_page: usize) -> Event {
@@ -112,11 +139,63 @@ impl Session {
         }
     }
 
-    /// Build the plan for a selection, and remember it for validate and apply.
+    /// Build the plan from a fresh inventory and the two explicit sets.
+    ///
+    /// The inventory is re-read in this same operation, not taken from the GUI's
+    /// snapshot: a removal target that vanished (`inventory_changed`) or a
+    /// sidecar that became unreadable (`inventory_invalid`) is caught before
+    /// anything is staged. The package plan preserves the settings block; only
+    /// the packages are explicit here.
     #[must_use]
-    pub fn plan(&self, selection: &Selection, revision: u64) -> Event {
+    pub fn plan(&self, revision: u64, additions: &[String], removals: &[String]) -> Event {
         let discovery = detect(&RealFs, &self.env);
-        match flow::prepare(&RealFs, &discovery.layout, &self.state_dir, None, selection) {
+        let target = match flow::sidecar(&discovery.layout, None) {
+            Ok(target) => target,
+            Err(error) => {
+                return Event::PlanFailed {
+                    revision,
+                    kind: PlanFailureKind::Other,
+                    message: error.to_string(),
+                    inventory: None,
+                }
+            }
+        };
+        let inventory = flow::inventory(&RealFs, &target);
+        let managed = match &inventory {
+            Inventory::Valid(block) => block.packages.clone(),
+            Inventory::Absent => Vec::new(),
+            Inventory::Invalid(problem) => {
+                return Event::PlanFailed {
+                    revision,
+                    kind: PlanFailureKind::InventoryInvalid,
+                    message: problem.to_string(),
+                    inventory: Some(inventory),
+                }
+            }
+        };
+        let packages = match flow::desired_packages(&managed, additions, removals) {
+            Ok(packages) => packages,
+            Err(error) => {
+                return Event::PlanFailed {
+                    revision,
+                    kind: PlanFailureKind::InventoryChanged,
+                    message: error.to_string(),
+                    inventory: Some(inventory),
+                }
+            }
+        };
+        let selection = Selection {
+            packages,
+            settings: Vec::new(),
+            settings_mode: nhs_core::module::SettingsMode::KeepExisting,
+        };
+        match flow::prepare(
+            &RealFs,
+            &discovery.layout,
+            &self.state_dir,
+            None,
+            &selection,
+        ) {
             Ok(prepared) => {
                 let plan = prepared.plan.clone();
                 match self.prepared.lock() {
@@ -124,7 +203,9 @@ impl Session {
                     Err(_) => {
                         return Event::PlanFailed {
                             revision,
+                            kind: PlanFailureKind::Other,
                             message: "the adapter's plan slot is poisoned".to_string(),
+                            inventory: None,
                         }
                     }
                 }
@@ -132,7 +213,9 @@ impl Session {
             }
             Err(error) => Event::PlanFailed {
                 revision,
+                kind: PlanFailureKind::Other,
                 message: error.to_string(),
+                inventory: None,
             },
         }
     }
@@ -213,6 +296,10 @@ impl Session {
             Ok(applied) => ApplyResult::Applied {
                 snapshot_id: applied.snapshot_id,
                 written: applied.written,
+                // What was written is now what ownership is read from. A
+                // failure returns before this point and leaves the sets and the
+                // previous snapshot alone.
+                inventory: self.read_inventory(),
             },
             Err(error) => ApplyResult::Failed {
                 message: error.to_string(),
@@ -222,13 +309,26 @@ impl Session {
     }
 
     /// Generations and past snapshots, read-only.
+    ///
+    /// The cross-check is the one approved process call: a single
+    /// `home-manager generations` with no arguments and a ten-second cap,
+    /// through the allowlisted [`Program::HomeManager`] path. Tests inject a
+    /// fake [`Runner`] through [`Self::history_with_runner`].
     #[must_use]
     pub fn history(&self) -> Event {
+        let runner = RealRunner::new(&self.env);
+        self.history_with_runner(&runner)
+    }
+
+    /// History with an injectable runner, used by the fake-runner tests.
+    #[must_use]
+    pub fn history_with_runner(&self, runner: &dyn Runner) -> Event {
         // Generations belong to the user's profile, not to a particular layout:
         // a classic or flake configuration still has them. Listing them here
         // keeps the history screen truthful for every layout.
         let profiles = self.env.state_home().join("nix").join("profiles");
         let state = nhs_core::discovery::generation_state(&RealFs, &profiles);
+        let cross_check = self.cross_check(runner, &state);
         let generations = state
             .generations
             .iter()
@@ -242,7 +342,56 @@ impl Session {
         Event::HistoryLoaded {
             generations,
             snapshots: self.snapshots(),
+            cross_check,
         }
+    }
+
+    fn cross_check(&self, runner: &dyn Runner, state: &GenerationState) -> GenerationCrossCheck {
+        let spec = CommandSpec::new(Program::HomeManager, self.env.home.clone())
+            .with_timeout(Duration::from_secs(10));
+        let mut sink = |_: Stream, _: &str| {};
+        let outcome = match runner.run(&spec, &CancelToken::new(), &mut sink) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return GenerationCrossCheck::Unavailable {
+                    reason: error.to_string(),
+                }
+            }
+        };
+        if !outcome.success() {
+            return GenerationCrossCheck::Unavailable {
+                reason: if outcome.timed_out {
+                    "home-manager generations timed out".to_string()
+                } else if outcome.cancelled {
+                    "home-manager generations was cancelled".to_string()
+                } else {
+                    "home-manager generations failed".to_string()
+                },
+            };
+        }
+        let Some((ids, current)) = parse_engine_generations(&outcome.stdout) else {
+            return GenerationCrossCheck::Unavailable {
+                reason: "home-manager generations output could not be parsed".to_string(),
+            };
+        };
+        let profile_ids: Vec<u32> = state
+            .generations
+            .iter()
+            .filter_map(|generation| generation.id)
+            .collect();
+        let mut profile_ids = profile_ids;
+        profile_ids.sort_unstable();
+        if ids != profile_ids {
+            return GenerationCrossCheck::Unavailable {
+                reason: "home-manager generations and profile links disagree".to_string(),
+            };
+        }
+        if current != state.current {
+            return GenerationCrossCheck::Unavailable {
+                reason: "home-manager generations current marker disagrees".to_string(),
+            };
+        }
+        GenerationCrossCheck::Agree { ids, current }
     }
 
     /// List past edit snapshots.
@@ -272,6 +421,42 @@ impl Session {
             .collect();
         snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.created_unix_secs));
         snapshots
+    }
+}
+
+/// Parse the ids and current marker from `home-manager generations` output.
+///
+/// The parser is deliberately conservative: it only accepts numeric tokens and
+/// an explicit current marker. Unrecognised output becomes `None`, which the
+/// caller reports as unavailable rather than guessing.
+fn parse_engine_generations(stdout: &str) -> Option<(Vec<u32>, Option<u32>)> {
+    let mut ids = Vec::new();
+    let mut current = None;
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut id = None;
+        for token in line.split_whitespace() {
+            let trimmed = token.trim_matches(|character: char| !character.is_ascii_digit());
+            if let Ok(value) = trimmed.parse::<u32>() {
+                id = Some(value);
+                break;
+            }
+        }
+        if let Some(value) = id {
+            ids.push(value);
+            if line.to_lowercase().contains("current") || line.trim_start().starts_with('*') {
+                current = Some(value);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        None
+    } else {
+        Some((ids, current))
     }
 }
 

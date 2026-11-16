@@ -248,6 +248,9 @@ impl DiscoveryAttempt {
 pub struct Discovery {
     pub layout: Layout,
     pub attempts: Vec<DiscoveryAttempt>,
+    /// Whether the detected flake text references `home.nix`, when a flake was
+    /// read. `None` means there was no flake text to inspect.
+    pub flake_references_home_nix: Option<bool>,
     /// Read-only generations for the user's Home Manager profile. This is
     /// populated for every layout, not only `ProfileOnly`, so a screen can show
     /// the current generation without turning discovery into an activation
@@ -355,6 +358,8 @@ pub fn detect(fs: &dyn FsView, env: &EnvView) -> Discovery {
         });
     }
 
+    let flake_references_home_nix = flake_text.as_deref().map(|text| text.contains(HOME_NIX));
+
     let layout = if candidates.len() > 1 {
         Layout::Unknown {
             reason: ambiguity_reason(&candidates),
@@ -372,6 +377,7 @@ pub fn detect(fs: &dyn FsView, env: &EnvView) -> Discovery {
     Discovery {
         layout,
         attempts,
+        flake_references_home_nix,
         generations,
     }
 }

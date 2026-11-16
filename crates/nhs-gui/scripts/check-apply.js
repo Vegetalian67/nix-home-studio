@@ -10,9 +10,11 @@ const sandbox = load(distDir);
 
 function state(overrides = {}) {
   return {
-    version: 3,
+    version: sandbox.__stateVersion,
     step: "log",
-    selected: 1,
+    additions: [],
+    removals: [],
+    desired: [],
     reviewed: true,
     busy: null,
     capabilities: { catalog: true, plan: true, validate: true, apply: true },
@@ -90,10 +92,11 @@ const history = render("history", {
     reason: "Rolling back is not available in this version.",
     generations: [{ id: 3, link: "/home/t/.local/state/nix/profiles/home-manager-3-link", target: null }],
     snapshots: [{ id: "1793373332-1-1", created: 0, outcome: "applied", files: 2 }],
+    cross_check: { state: "agree", ids: [3], current: 3, reason: null },
   },
 });
 const historyText = history.textContent;
-for (const needle of ["History", "Rolling back is not available", "home-manager-3-link", "1793373332-1-1", "applied"]) {
+for (const needle of ["History", "Rolling back is not available", "home-manager-3-link", "home-manager generations agrees", "1793373332-1-1", "applied"]) {
   if (!historyText.includes(needle)) {
     console.error(`history: missing ${JSON.stringify(needle)} in:\n${historyText}`);
     process.exit(1);
@@ -115,9 +118,10 @@ const zhHistory = render("history", {
     reason: "Rolling back is not available in this version.",
     generations: [],
     snapshots: [],
+    cross_check: { state: "unavailable", ids: [], current: null, reason: "engine missing" },
   },
 });
-if (!zhHistory.textContent.includes("此版本不支持回滚")) {
+if (!zhHistory.textContent.includes("此版本不支持回滚") || !zhHistory.textContent.includes("home-manager generations 不可用")) {
   console.error(`history zh: missing translated read-only note in:\n${zhHistory.textContent}`);
   process.exit(1);
 }

@@ -163,6 +163,15 @@ impl Catalog {
         &self.entries
     }
 
+    /// Look up one entry by its exact attribute string.
+    ///
+    /// Display names are not evidence of identity: callers that need to compare
+    /// packages must use the attribute.
+    #[must_use]
+    pub fn entry(&self, attr: &str) -> Option<&CatalogEntry> {
+        self.entries.iter().find(|entry| entry.attr == attr)
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()

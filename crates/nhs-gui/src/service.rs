@@ -140,6 +140,9 @@ impl Service {
             rounds = rounds.saturating_add(1);
             match intent {
                 Intent::Discover => response = core.app.handle(self.inner.session.discover()),
+                Intent::ReadInventory => {
+                    response = core.app.handle(self.inner.session.inventory());
+                }
                 Intent::Search {
                     query,
                     filters,
@@ -150,14 +153,16 @@ impl Service {
                         .app
                         .handle(self.inner.session.search(&query, &filters, page, per_page));
                 }
-                Intent::BuildPlan { revision } => {
-                    let selection = nhs_core::flow::Selection {
-                        packages: core.app.selected().to_vec(),
-                        settings: core.app.settings().to_vec(),
-                    };
+                Intent::BuildPlan {
+                    revision,
+                    additions,
+                    removals,
+                } => {
+                    // The adapter re-reads the sidecar; the sets are the only
+                    // package state that travels from the window.
                     response = core
                         .app
-                        .handle(self.inner.session.plan(&selection, revision));
+                        .handle(self.inner.session.plan(revision, &additions, &removals));
                 }
                 Intent::LoadHistory => response = core.app.handle(self.inner.session.history()),
                 Intent::Validate { revision, attempt } => {

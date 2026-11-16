@@ -11,9 +11,11 @@ const sandbox = load(distDir);
 
 function base(validation, overrides = {}) {
   return {
-    version: 3,
+    version: sandbox.__stateVersion,
     step: "validation",
-    selected: 1,
+    additions: [],
+    removals: [],
+    desired: [],
     reviewed: true,
     busy: null,
     capabilities: { catalog: true, plan: true, validate: true, apply: true },
@@ -61,15 +63,108 @@ const failed = render(
     kind: { code: "syntax-error", label: "syntax-error" },
     summary: "error: syntax error, unexpected '}'",
     hint: "Fix the Nix syntax at the reported location.",
-    location: "/tmp/home.nix:4:1",
+    location: "/tmp/scratch-1/root/home.nix:4:1",
     scratch: "/tmp/scratch-1",
+  },
+  {
+    discovery: {
+      kind: "classic-home",
+      editable: true,
+      root: "/home/test/.config/home-manager",
+      main_file: "/home/test/.config/home-manager/home.nix",
+    },
   }),
 );
 expect(
   "zh diagnosis",
   failed,
-  ["构建失败", "语法错误", "请修正报告位置处的 Nix 语法。", "error: syntax error", "/tmp/home.nix:4:1", "/tmp/scratch-1"],
-  ["Fix the Nix syntax"],
+  [
+    "构建失败",
+    "语法错误",
+    "请修正报告位置处的 Nix 语法。",
+    "error: syntax error",
+    "/tmp/scratch-1/root/home.nix:4:1",
+    "打开配置中的 /home/test/.config/home-manager/home.nix:4:1",
+    "/tmp/scratch-1",
+  ],
+  ["Fix the Nix syntax", "临时校验副本"],
+);
+
+const alreadyReal = render(
+  base(
+    {
+      success: false,
+      command: "home-manager build -f home.nix",
+      millis: 100,
+      kind: { code: "syntax-error", label: "syntax-error" },
+      summary: "error: syntax error",
+      hint: "Fix the syntax.",
+      location: "/home/test/.config/home-manager/home.nix:4:1",
+      scratch: "/tmp/scratch-1",
+    },
+    {
+      discovery: {
+        kind: "classic-home",
+        editable: true,
+        root: "/home/test/.config/home-manager",
+        main_file: "/home/test/.config/home-manager/home.nix",
+      },
+    },
+  ),
+);
+expect(
+  "diagnosis already real",
+  alreadyReal,
+  ["/home/test/.config/home-manager/home.nix:4:1", "error: syntax error", "请修正", "打开配置中的 /home/test/.config/home-manager/home.nix:4:1"],
+  ["临时校验副本", "不在你的配置中"],
+);
+
+const copyOnly = render(
+  base({
+    success: false,
+    command: "home-manager build -f home.nix",
+    millis: 100,
+    kind: { code: "syntax-error", label: "syntax-error" },
+    summary: "error: syntax error",
+    hint: "Fix the syntax.",
+    location: "/tmp/scratch-1/root/home.nix:4:1",
+    scratch: "/tmp/scratch-1",
+  }),
+);
+expect(
+  "diagnosis copy only",
+  copyOnly,
+  ["/tmp/scratch-1/root/home.nix:4:1", "error: syntax error", "请修正", "报告的位置在临时校验副本中"],
+  ["打开配置中的", "不在你的配置中"],
+);
+
+const outside = render(
+  base(
+    {
+      success: false,
+      command: "home-manager build -f home.nix",
+      millis: 100,
+      kind: { code: "syntax-error", label: "syntax-error" },
+      summary: "error: syntax error",
+      hint: "Fix the syntax.",
+      location: "/nix/store/abc-source.nix:4:1",
+      scratch: "/tmp/scratch-1",
+    },
+    {
+      discovery: {
+        kind: "classic-home",
+        editable: true,
+        root: "/home/test/.config/home-manager",
+        main_file: "/home/test/.config/home-manager/home.nix",
+      },
+    },
+  ),
+);
+expect(
+  "diagnosis outside",
+  outside,
+  ["/nix/store/abc-source.nix:4:1", "error: syntax error", "请修正", "报告的位置不在你的配置中"],
+  ["临时校验副本", "打开配置中的"],
 );
 
 sandbox.__setLang("en");

@@ -91,7 +91,7 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | M6.5 | 已验收（真实环境验收；修复“校验依赖 PATH”缺陷，提交 `c852646`） |
 | M6.6 | 审计、修复与收尾**已完成**（2026-11-04 / 2026-11-09）：`docs/m66-accessibility-audit.md`、`docs/m66-accessibility-report.md`；6 个 GUI 缺陷、skip link、1100×700 默认窗口已处理；环境缺口见下表 |
 | M7（历史，`M7-gens`） | **已关闭 2026-11-08**：generation 只读列表、打包、隔离 E2E、Gate 8 test-only 证据 |
-| M7 (hm) | **进行中**：WP1 布局识别、WP2 配置状态已实现（2026-11-09）；WP3 包管理流程下一步 |
+| M7 (hm) | **closeout pending**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；真机验证未完成 |
 | 产品激活 / 回滚 | **产品从不执行** `home-manager switch` 或 rollback；E2E 只是测试沙箱 |
 | 真实主机 | profile-only 布局，4 generations，resolved current generation 4，Home Manager 从 store 解析 |
 | 未跟踪文件 | `.mcp.json`（不属于本项目提交内容） |
@@ -179,7 +179,7 @@ Domain A 优先做成熟；B–E 不得提前动工。
 | --- | --- | --- | --- |
 | M6.5 | 基础可靠性 | 真实环境验收、store 工具链修复 | 已完成 |
 | M6.6 | 交互与可访问性 | 键盘、焦点、AT-SPI、HiDPI | 审计 + 修复已完成；剩余验证项见 §3 |
-| M7 (hm) | Home Manager 完整体验 | 日常配置管理 | **进行中：WP1 布局识别与 WP2 配置状态已实现（2026-11-09）；WP3 下一步** |
+| M7 (hm) | Home Manager 完整体验 | 日常配置管理 | **进行中：WP1、WP2 已实现（2026-11-09）；WP3.1、WP3.2 已实现（2026-11-14）；WP3.3 冲突提示（2026-11-15）；WP3.4 分页、WP4 诊断、WP5 备份、WP6–WP8（2026-11-16）；M7 closeout** |
 | M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | 已定义，未开始 |
 | M9 | Nix Doctor | 代码诊断与质量检查 | 已定义，未开始 |
 | M10 | Machine Profile | 机器环境档案（数据模型优先） | 已定义，未开始 |
@@ -440,8 +440,10 @@ Gate 8（隔离 E2E）现有证据为 **PASS (test-only, 2026-11-08)**，
   真实桌面启动与 AT-SPI 语义已验证；本机平铺合成器未按默认几何显示窗口，键盘
   焦点由自动化回归覆盖。屏幕阅读器语音、125% / 150% 缩放、真实 200% HiDPI、
   表头语音导航仍是环境/辅助技术验证缺口，不得报成通过。
-- 当前阶段为 `M7` (hm)：Home Manager 完整体验；WP1 布局识别与 WP2 配置状态已完成，
-  WP3 包管理流程下一步。与 `M7-gens` 的边界见 §10.1，不重做 generations、
+- 当前阶段为 `M7` (hm)：Home Manager 完整体验；WP1 布局识别、WP2 配置状态、
+  WP3.1 只读库存、WP3.2 显式增删、WP3.3 冲突提示、WP3.4 搜索分页、
+  WP4 错误诊断、WP5 备份说明、WP6 apply 可靠性、WP7 history 交叉校验（实现；真机未验证）与 WP8 flake 兼容评估已完成（2026-11-16），等待 M7 closeout 与真机验证。
+  与 `M7-gens` 的边界见 §10.1，不重做 generations、
   不扩大 rollback 权限、不引入系统级激活。
 - M8 之后依次 M9 → M10 → M11 → M12；M8 的解析结果必须被后续阶段复用。
 - 不内置 Neovim；不急于开发 NixOS 管理功能。

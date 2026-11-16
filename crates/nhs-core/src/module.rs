@@ -10,6 +10,8 @@
 //! are ordinary comments so Nix ignores them. Rewriting an existing file is
 //! [`crate::module`]'s second job; this part only renders and validates.
 
+use std::path::PathBuf;
+
 use rnix::ast::{self, HasEntry};
 
 use crate::discovery::Layout;
@@ -26,6 +28,67 @@ pub const MANAGED_END: &str = "# nhs:managed:end";
 pub const SETTINGS_START: &str = "# nhs:settings:start";
 /// End of the block that holds option settings.
 pub const SETTINGS_END: &str = "# nhs:settings:end";
+
+/// Packages parsed out of a sidecar's managed block.
+///
+/// `packages` is sorted by byte value and contains no duplicates: the parser
+/// refuses a repeated attribute instead of collapsing it, because a rewrite
+/// would silently drop the second copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedBlock {
+    pub packages: Vec<String>,
+}
+
+/// What a layout's sidecar file says about NHS ownership.
+///
+/// `Absent` and `Invalid` are different facts: no file exists versus a file
+/// that exists but is not a supported managed block. Only `Valid` may be used
+/// as an ownership source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inventory {
+    Valid(ManagedBlock),
+    Absent,
+    Invalid(InventoryProblem),
+}
+
+/// Why an existing sidecar is not a supported managed block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InventoryProblem {
+    /// The file could not be read as UTF-8 text (permissions, IO, encoding).
+    Unreadable { path: PathBuf, reason: String },
+    /// The file exists, but the main configuration does not import it as the
+    /// plain path NHS writes. Treating it as managed would activate stale
+    /// content on the next write.
+    NotImported,
+    /// The marker/shape guard refused the file; `detail` is the guard's wording
+    /// with the line it found.
+    NotSupported { detail: String },
+    /// The managed block names the same attribute twice.
+    DuplicatePackage { attr: String, line: usize },
+}
+
+impl std::fmt::Display for InventoryProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable { path, reason } => {
+                write!(f, "cannot read {}: {reason}", path.display())
+            }
+            Self::NotImported => write!(
+                f,
+                "the NHS module exists but the main configuration does not import it, so \
+                 nothing in it is managed until the import is repaired"
+            ),
+            Self::NotSupported { detail } => write!(f, "{detail}"),
+            Self::DuplicatePackage { attr, line } => write!(
+                f,
+                "`pkgs.{attr}` appears twice in the managed package block (line {line}); \
+                 the file was not used"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InventoryProblem {}
 
 /// Which module system an option belongs to.
 ///
@@ -61,6 +124,21 @@ pub struct Setting {
     pub value: SettingValue,
     /// Whether this option is allowed in a Home Manager module.
     pub scope: Scope,
+}
+
+/// What a package-only rewrite does with the settings block.
+///
+/// `KeepExisting` copies the bytes between the settings markers unchanged. A GUI
+/// package plan has no settings editor, so regenerating the block from an empty
+/// list would erase settings the user never touched. `Replace` is the CLI's
+/// behaviour: `--set` is the complete settings selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsMode {
+    /// Preserve the existing settings block byte for byte.
+    #[default]
+    KeepExisting,
+    /// Render the block from the spec, replacing what was there.
+    Replace,
 }
 
 /// Which module system the generated text is for.
@@ -594,9 +672,26 @@ impl Block {
 /// re-parsed before it is returned; a rewrite that would not parse is an error,
 /// never output.
 pub fn rewrite(old_text: &str, spec: &ModuleSpec, target: Target) -> Result<String, ModuleError> {
+    rewrite_with(old_text, spec, target, SettingsMode::Replace)
+}
+
+/// Rewrite an existing module, choosing what happens to the settings block.
+///
+/// [`SettingsMode::KeepExisting`] copies the settings interior verbatim: a
+/// package-only plan cannot erase settings it never read. The block is still
+/// shape-checked, because `Valid` inventory has the same requirement.
+pub fn rewrite_with(
+    old_text: &str,
+    spec: &ModuleSpec,
+    target: Target,
+    settings_mode: SettingsMode,
+) -> Result<String, ModuleError> {
     check_target(spec, target)?;
     let packages = normalize_packages(&spec.packages)?;
-    let settings = normalize_settings(&spec.settings)?;
+    let settings = match settings_mode {
+        SettingsMode::Replace => normalize_settings(&spec.settings)?,
+        SettingsMode::KeepExisting => Vec::new(),
+    };
 
     validate::parse(old_text).map_err(|error| ModuleError::NotParseable {
         detail: error.detail,
@@ -615,7 +710,12 @@ pub fn rewrite(old_text: &str, spec: &ModuleSpec, target: Target) -> Result<Stri
     )?;
 
     let new_managed = render_packages(&packages, &found.managed_indent(old_text), &style);
-    let new_settings = render_settings(&settings, &found.settings_indent(old_text), &style);
+    let new_settings = match settings_mode {
+        SettingsMode::Replace => {
+            render_settings(&settings, &found.settings_indent(old_text), &style)
+        }
+        SettingsMode::KeepExisting => String::new(),
+    };
 
     let mut out = String::with_capacity(old_text.len() + new_managed.len() + new_settings.len());
     out.push_str(old_text.get(..found.managed_interior_start()).unwrap_or(""));
@@ -628,13 +728,69 @@ pub fn rewrite(old_text: &str, spec: &ModuleSpec, target: Target) -> Result<Stri
             .get(found.managed_end.start..found.settings_interior_start())
             .unwrap_or(""),
     );
-    out.push_str(&new_settings);
+    match settings_mode {
+        SettingsMode::Replace => out.push_str(&new_settings),
+        // The interior is copied byte for byte, including indentation and line
+        // endings. Nothing outside the managed block is re-rendered.
+        SettingsMode::KeepExisting => out.push_str(found.settings_interior(old_text)),
+    }
     out.push_str(old_text.get(found.settings_end.start..).unwrap_or(""));
 
     validate::parse(&out).map_err(|error| ModuleError::RenderedTextDoesNotParse {
         detail: error.detail,
     })?;
     Ok(out)
+}
+
+/// Read the packages a sidecar says NHS owns, without touching it.
+///
+/// This is a pure function of the text: it applies the same parse, marker and
+/// shape guards the rewrite path uses, and adds one rule of its own — a repeated
+/// attribute is refused. It is deliberately stricter than `rewrite` there:
+/// `rewrite` would render the set and silently drop the duplicate, while an
+/// inventory that does so would misreport what is on disk.
+///
+/// A file whose *settings* block is not supported is refused too: `Valid` means
+/// "this file can be prepared safely", not merely "the package list parses".
+pub fn inventory(text: &str) -> Result<ManagedBlock, InventoryProblem> {
+    if let Err(error) = validate::parse(text) {
+        return Err(InventoryProblem::NotSupported {
+            detail: ModuleError::NotParseable {
+                detail: error.detail,
+            }
+            .to_string(),
+        });
+    }
+
+    let found = locate_markers(text).map_err(|error| InventoryProblem::NotSupported {
+        detail: error.to_string(),
+    })?;
+    let attrs = check_managed_block(found.managed_interior(text), found.managed_start.number + 1)
+        .map_err(|error| InventoryProblem::NotSupported {
+        detail: error.to_string(),
+    })?;
+    check_settings_block(
+        found.settings_interior(text),
+        found.settings_start.number + 1,
+    )
+    .map_err(|error| InventoryProblem::NotSupported {
+        detail: error.to_string(),
+    })?;
+
+    let mut packages: Vec<String> = Vec::with_capacity(attrs.len());
+    let mut seen: Vec<&str> = Vec::with_capacity(attrs.len());
+    for (attr, line) in &attrs {
+        if seen.contains(&attr.as_str()) {
+            return Err(InventoryProblem::DuplicatePackage {
+                attr: attr.clone(),
+                line: *line,
+            });
+        }
+        seen.push(attr);
+        packages.push(attr.clone());
+    }
+    packages.sort_unstable();
+    Ok(ManagedBlock { packages })
 }
 
 /// One source line: byte range of its content (without the line ending) and the
@@ -853,7 +1009,10 @@ fn require_only_bindings(
 }
 
 /// Validate the package block's shape.
-fn check_managed_block(interior: &str, first_line: usize) -> Result<(), ModuleError> {
+fn check_managed_block(
+    interior: &str,
+    first_line: usize,
+) -> Result<Vec<(String, usize)>, ModuleError> {
     // A leading and trailing newline keep the interior at byte offset 2 and let a
     // block whose binding shares a line with its marker still parse.
     let probe = format!("{{\n{interior}\n}}");
@@ -919,6 +1078,7 @@ fn check_managed_block(interior: &str, first_line: usize) -> Result<(), ModuleEr
             reason: "`home.packages` must be a list literal".to_string(),
         })?;
 
+    let mut attrs: Vec<(String, usize)> = Vec::new();
     for element in value.children() {
         let text = element.text().to_string();
         let element_line = block_line(
@@ -947,10 +1107,11 @@ fn check_managed_block(interior: &str, first_line: usize) -> Result<(), ModuleEr
             line: element_line,
             reason: format!("`{text}` is not a plain package reference ({reason})"),
         })?;
+        attrs.push((rest.to_string(), element_line));
     }
 
     refuse_comment_in(interior, Block::Managed, first_line)?;
-    Ok(())
+    Ok(attrs)
 }
 
 /// Validate the settings block's shape.

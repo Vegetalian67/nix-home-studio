@@ -19,15 +19,18 @@
 //! [`Event::Discovered`]; a layout change invalidates anything built against the
 //! old one, exactly as a selection change does.
 
+mod notice;
 pub mod strings;
+
+pub use notice::{conflict_notices, notice_for, Notice, NoticeCode};
 
 use std::path::PathBuf;
 
-use nhs_core::catalog::Filters;
+use nhs_core::catalog::{Catalog, Filters};
 use nhs_core::discovery::{Discovery, Layout};
 use nhs_core::edit::Plan;
 use nhs_core::validation::ValidationReport;
-use nhs_core::Setting;
+use nhs_core::{Inventory, Setting};
 
 /// How many log lines the view model keeps before dropping the oldest.
 pub const MAX_LOG_LINES: usize = 5_000;
@@ -56,6 +59,13 @@ pub enum RefusalCode {
     NotConfirmed,
     LayoutNotEditable,
     AlreadyApplied,
+    /// The sidecar is unreadable or unsupported; add, remove and plan are
+    /// refused until a later read succeeds.
+    InventoryInvalid,
+    /// The first inventory read has not finished, so ownership is unknown.
+    InventoryPending,
+    /// A plan-time fresh read no longer manages a package the user removed.
+    InventoryChanged,
 }
 
 impl RefusalCode {
@@ -73,6 +83,9 @@ impl RefusalCode {
             Self::NotConfirmed => "not_confirmed",
             Self::LayoutNotEditable => "layout_not_editable",
             Self::AlreadyApplied => "already_applied",
+            Self::InventoryInvalid => "inventory_invalid",
+            Self::InventoryPending => "inventory_pending",
+            Self::InventoryChanged => "inventory_changed",
         }
     }
 
@@ -89,6 +102,9 @@ impl RefusalCode {
             Self::NotConfirmed => strings::NOT_CONFIRMED,
             Self::LayoutNotEditable => strings::LAYOUT_NOT_EDITABLE,
             Self::AlreadyApplied => strings::ALREADY_APPLIED,
+            Self::InventoryInvalid => strings::INVENTORY_INVALID,
+            Self::InventoryPending => strings::INVENTORY_PENDING,
+            Self::InventoryChanged => strings::INVENTORY_CHANGED,
         }
     }
 }
@@ -114,6 +130,8 @@ impl Refusal {
 pub enum Intent {
     /// Read the layout, toolchain and generations.
     Discover,
+    /// Read the sidecar's managed block, read-only (M7-hm WP3.1).
+    ReadInventory,
     /// Search the catalogue. `filters` are core's own, so the meaning is shared.
     Search {
         query: String,
@@ -121,8 +139,14 @@ pub enum Intent {
         page: usize,
         per_page: usize,
     },
-    /// Render the sidecar, inject the import and stage the changes.
-    BuildPlan { revision: u64 },
+    /// Re-read the inventory and build the plan from it plus the two explicit
+    /// sets. It deliberately carries no package list composed from a snapshot:
+    /// the adapter reads the file in the same operation.
+    BuildPlan {
+        revision: u64,
+        additions: Vec<String>,
+        removals: Vec<String>,
+    },
     /// Validate the plan in a scratch copy. `attempt` identifies this run, so a
     /// result from an earlier run cannot overwrite a later one.
     Validate { revision: u64, attempt: u64 },
@@ -213,9 +237,61 @@ pub enum PlanState {
     Pending,
     /// Ready and bound to the current revision.
     Ready,
-    /// The adapter could not build it (a refusal from `nhs-core`, e.g. a
-    /// hand-modified managed block).
-    Failed(String),
+    /// The adapter could not build it (a refusal from `nhs-core`, or a fresh
+    /// inventory that invalidated the request). `code` is stable and translated;
+    /// `message` is the engine's wording.
+    Failed { code: &'static str, message: String },
+}
+
+/// Where the sidecar inventory stands.
+///
+/// `NotApplicable` is the honest answer for a layout NHS may not edit; it must
+/// never be rendered as `Absent`, which means "an editable layout with no
+/// sidecar yet".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InventoryState {
+    /// No read has been requested yet.
+    #[default]
+    Unknown,
+    /// A read is in flight.
+    Pending,
+    /// The layout has no NHS sidecar concept (NixOS, profile-only, unknown).
+    NotApplicable,
+    /// The last completed read.
+    Loaded(Inventory),
+}
+
+/// The shape of the last completed read, kept across the `Pending` phase of a
+/// re-check so the next read can be compared with what the plan was built on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum InventoryClass {
+    #[default]
+    Unknown,
+    NotApplicable,
+    Absent,
+    Valid,
+    Invalid,
+}
+
+impl InventoryClass {
+    fn of(state: &InventoryState) -> Self {
+        match state {
+            InventoryState::Loaded(Inventory::Valid(_)) => Self::Valid,
+            InventoryState::Loaded(Inventory::Absent) => Self::Absent,
+            InventoryState::Loaded(Inventory::Invalid(_)) => Self::Invalid,
+            InventoryState::NotApplicable => Self::NotApplicable,
+            InventoryState::Unknown | InventoryState::Pending => Self::Unknown,
+        }
+    }
+
+    /// A plan's file operation depends on whether the sidecar exists. Invalid
+    /// fails closed, so it too voids everything derived from the old read.
+    fn voids_derived_state(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Absent, Self::Valid) | (Self::Valid, Self::Absent)
+        ) || next == Self::Invalid
+    }
 }
 
 /// A finished validation, bound to the revision it was produced from.
@@ -242,6 +318,23 @@ pub struct GenerationSummary {
     pub current: bool,
 }
 
+/// What the approved `home-manager generations` read reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationCrossCheck {
+    /// The engine and the profile links agree on ids and the current marker.
+    Agree { ids: Vec<u32>, current: Option<u32> },
+    /// The engine was missing, failed, timed out, or could not be parsed.
+    Unavailable { reason: String },
+}
+
+impl Default for GenerationCrossCheck {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: "engine output unavailable".to_string(),
+        }
+    }
+}
+
 /// One past edit snapshot, read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotSummary {
@@ -256,6 +349,8 @@ pub struct SnapshotSummary {
 pub struct HistoryView {
     pub generations: Vec<GenerationSummary>,
     pub snapshots: Vec<SnapshotSummary>,
+    /// Result of the single approved read-only `home-manager generations` call.
+    pub cross_check: GenerationCrossCheck,
 }
 
 impl HistoryView {
@@ -318,12 +413,48 @@ pub enum ApplyState {
     },
 }
 
+/// Why a plan request failed.
+///
+/// The first two refresh the window's inventory snapshot and invalidate
+/// everything derived from it; `Other` is an ordinary build refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanFailureKind {
+    /// The fresh sidecar is not a supported managed block.
+    InventoryInvalid,
+    /// The fresh managed set no longer contains a removal target.
+    InventoryChanged,
+    /// Any other refusal from core.
+    Other,
+}
+
+impl PlanFailureKind {
+    /// Stable code for the report and the UI.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InventoryInvalid => "inventory_invalid",
+            Self::InventoryChanged => "inventory_changed",
+            Self::Other => "plan_failed",
+        }
+    }
+
+    /// True when the failure carries a fresh inventory that replaces the
+    /// snapshot and therefore voids the current revision.
+    #[must_use]
+    pub fn refreshes_inventory(self) -> bool {
+        matches!(self, Self::InventoryInvalid | Self::InventoryChanged)
+    }
+}
+
 /// The result the adapter reports after `EditEngine::commit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyResult {
     Applied {
         snapshot_id: String,
         written: Vec<PathBuf>,
+        /// The inventory re-read after the write. `None` means the layout could
+        /// not be resolved, which the window already treats as not applicable.
+        inventory: Option<Inventory>,
     },
     Failed {
         message: String,
@@ -336,9 +467,17 @@ pub struct App {
     step: Step,
     discovery: Option<Discovery>,
     discovery_error: Option<String>,
+    inventory: InventoryState,
+    /// Shape of the last completed read; `Pending` must not erase it.
+    inventory_class: InventoryClass,
     catalog: CatalogView,
-    selected: Vec<String>,
+    /// Curated attributes the user added explicitly, sorted by exact attr.
+    additions: Vec<String>,
+    /// Managed attributes the user removed explicitly, sorted by exact attr.
+    removals: Vec<String>,
     settings: Vec<Setting>,
+    /// One event-derived explanation (`not_managed` or a defensive add).
+    transient_notice: Option<Notice>,
     /// Identity of the current plan attempt.
     ///
     /// Bumped when the selection changes **and** on every plan request, because
@@ -358,6 +497,10 @@ pub struct App {
     confirmed_for: Option<u64>,
     log: BuildLogView,
     apply: ApplyState,
+    /// True after a successful apply of the current revision, until a new plan
+    /// or selection starts. The `ApplyState::Applied` record keeps its own
+    /// revision for the log.
+    applied_current: bool,
     history: Option<HistoryView>,
 }
 
@@ -374,9 +517,13 @@ impl App {
             step: Step::Discover,
             discovery: None,
             discovery_error: None,
+            inventory: InventoryState::Unknown,
+            inventory_class: InventoryClass::Unknown,
             catalog: CatalogView::default(),
-            selected: Vec::new(),
+            additions: Vec::new(),
+            removals: Vec::new(),
             settings: Vec::new(),
+            transient_notice: None,
             revision: 0,
             validation_attempt: 0,
             validation_done: None,
@@ -387,6 +534,7 @@ impl App {
             confirmed_for: None,
             log: BuildLogView::default(),
             apply: ApplyState::Idle,
+            applied_current: false,
             history: None,
         }
     }
@@ -409,13 +557,45 @@ impl App {
     }
 
     #[must_use]
+    pub fn inventory(&self) -> &InventoryState {
+        &self.inventory
+    }
+
+    #[must_use]
     pub fn catalog(&self) -> &CatalogView {
         &self.catalog
     }
 
     #[must_use]
-    pub fn selected(&self) -> &[String] {
-        &self.selected
+    pub fn additions(&self) -> &[String] {
+        &self.additions
+    }
+
+    #[must_use]
+    pub fn removals(&self) -> &[String] {
+        &self.removals
+    }
+
+    /// Conflict notices for the current hits, managed list and explicit
+    /// additions. This is a read-only view; it never changes the desired set.
+    #[must_use]
+    pub fn notices(&self) -> Vec<Notice> {
+        let Ok(catalog) = Catalog::builtin() else {
+            return self.transient_notice.iter().cloned().collect();
+        };
+        let mut notices = conflict_notices(
+            &catalog,
+            self.managed_packages(),
+            &self.additions,
+            &self.removals,
+            &self.catalog.hits,
+        );
+        if let Some(notice) = &self.transient_notice {
+            notices.push(notice.clone());
+        }
+        notices.sort();
+        notices.dedup();
+        notices
     }
 
     #[must_use]
@@ -424,8 +604,52 @@ impl App {
     }
 
     #[must_use]
-    pub fn is_selected(&self, attr: &str) -> bool {
-        self.selected.iter().any(|selected| selected == attr)
+    pub fn is_added(&self, attr: &str) -> bool {
+        self.additions.iter().any(|added| added == attr)
+    }
+
+    #[must_use]
+    pub fn is_removed(&self, attr: &str) -> bool {
+        self.removals.iter().any(|removed| removed == attr)
+    }
+
+    /// The managed package list, when the current snapshot is `Valid`. `Absent`
+    /// and every non-loaded state have no managed packages.
+    #[must_use]
+    pub fn managed_packages(&self) -> &[String] {
+        match &self.inventory {
+            InventoryState::Loaded(Inventory::Valid(block)) => &block.packages,
+            _ => &[],
+        }
+    }
+
+    /// The desired set computed from the snapshot, for display and counts only.
+    ///
+    /// Planning never uses this: the adapter rebuilds it from a fresh read. A
+    /// removal that the snapshot no longer lists is ignored here, and the plan
+    /// request reports `inventory_changed` instead.
+    #[must_use]
+    pub fn desired_packages(&self) -> Vec<String> {
+        let managed = self.managed_packages();
+        let mut desired: Vec<String> = managed
+            .iter()
+            .filter(|attr| !self.removals.iter().any(|removed| removed == *attr))
+            .cloned()
+            .collect();
+        for addition in &self.additions {
+            if !desired.contains(addition) {
+                desired.push(addition.clone());
+            }
+        }
+        desired.sort_unstable();
+        desired.dedup();
+        desired
+    }
+
+    /// True when the user made an explicit package change that a plan can show.
+    #[must_use]
+    pub fn has_explicit_changes(&self) -> bool {
+        !self.additions.is_empty() || !self.removals.is_empty()
     }
 
     #[must_use]
@@ -544,6 +768,12 @@ impl App {
         if !self.editable() {
             return Err(RefusalCode::LayoutNotEditable);
         }
+        // Check this before the plan/validation chain: a successful apply
+        // consumes the plan and bumps the revision, so the old "NoPlan" answer
+        // would hide that this revision was already written.
+        if self.applied_current {
+            return Err(RefusalCode::AlreadyApplied);
+        }
         if self.plan.is_none() {
             return Err(RefusalCode::NoPlan);
         }
@@ -563,12 +793,6 @@ impl App {
             ReviewState::Acknowledged { revision } if revision == self.revision => {}
             _ => return Err(RefusalCode::DiffNotReviewed),
         }
-        // The same plan must not be written twice: returning to the
-        // confirmation screen after a successful apply would otherwise pass
-        // every other check, because plan, validation and review still match.
-        if matches!(self.apply, ApplyState::Applied { revision, .. } if revision == self.revision) {
-            return Err(RefusalCode::AlreadyApplied);
-        }
         Ok(ApplyTicket(()))
     }
 
@@ -585,17 +809,80 @@ impl App {
                 });
                 self.discovery_error = None;
                 self.discovery = Some(discovery);
+                self.transient_notice = None;
                 // Unconditional on purpose: a plan that is still being built
                 // has no `plan` value yet, so "invalidate only if something
                 // exists" would let the old layout's result land after the
                 // switch.
                 if changed {
+                    // The explicit sets described another configuration.
+                    self.additions.clear();
+                    self.removals.clear();
+                    self.inventory_class = InventoryClass::Unknown;
+                    self.invalidate_selection();
+                }
+                // The layout is known now, so the next fact is what its sidecar
+                // says. `Pending` is replaced only by a read for this discovery.
+                self.inventory = InventoryState::Pending;
+                Response::intent(Intent::ReadInventory)
+            }
+            Event::InventoryRead(inventory) => {
+                if self.inventory != InventoryState::Pending {
+                    // A late read for an older discovery cannot speak for this one.
+                    return Response::none();
+                }
+                self.transient_notice = None;
+                let loaded = match inventory {
+                    Some(inventory) => InventoryState::Loaded(inventory),
+                    None => InventoryState::NotApplicable,
+                };
+                // A completed re-check is where a removal that no longer names a
+                // managed attribute is dropped. The file changed outside NHS, so
+                // the removal cannot be planned, and the window would have no row
+                // left to restore it from. Additions are not pruned: one that
+                // became managed externally is harmless (the union holds one
+                // copy), and dropping it would invalidate a still-valid plan.
+                let mut pruned = false;
+                match &loaded {
+                    InventoryState::Loaded(Inventory::Valid(block)) => {
+                        let managed = &block.packages;
+                        let before = self.removals.len();
+                        self.removals.retain(|removed| managed.contains(removed));
+                        pruned = self.removals.len() != before;
+                    }
+                    InventoryState::Loaded(Inventory::Absent) => {
+                        pruned = !self.removals.is_empty();
+                        self.removals.clear();
+                    }
+                    InventoryState::Loaded(Inventory::Invalid(_))
+                    | InventoryState::NotApplicable
+                    | InventoryState::Unknown
+                    | InventoryState::Pending => {}
+                }
+                let next_class = InventoryClass::of(&loaded);
+                let structural = self.inventory_class.voids_derived_state(next_class);
+                self.inventory_class = next_class;
+                self.inventory = loaded;
+                if pruned || structural {
+                    // The desired set changed, or the plan's file operation no
+                    // longer matches the disk (create vs rewrite, or a block that
+                    // must not be planned), so the derived state cannot stand.
                     self.invalidate_selection();
                 }
                 Response::none()
             }
             Event::DiscoveryFailed(message) => {
+                self.transient_notice = None;
                 self.discovery_error = Some(message);
+                // The layout is unknown, so any earlier inventory described a
+                // configuration this run can no longer vouch for.
+                self.inventory = InventoryState::Unknown;
+                self.inventory_class = InventoryClass::Unknown;
+                // The layout is unreadable, so a plan, validation or
+                // confirmation built before the failure cannot be trusted.
+                // The explicit sets stay: they are the user's edits, not a
+                // fact about the disk.
+                self.invalidate_selection();
                 Response::none()
             }
             Event::SearchSubmitted {
@@ -608,6 +895,7 @@ impl App {
                 self.catalog.filters.clone_from(&filters);
                 self.catalog.page = page;
                 self.catalog.per_page = per_page;
+                self.transient_notice = None;
                 self.step = Step::Catalog;
                 Response::intent(Intent::Search {
                     query,
@@ -627,16 +915,70 @@ impl App {
                 self.catalog.page = page;
                 self.catalog.pages = pages;
                 self.catalog.searched = true;
+                self.transient_notice = None;
                 self.step = Step::Catalog;
                 Response::none()
             }
-            Event::PackageToggled(attr) => {
-                if let Some(index) = self.selected.iter().position(|name| name == &attr) {
-                    self.selected.remove(index);
-                } else {
-                    self.selected.push(attr);
+            Event::PackageAdded(attr) => {
+                self.transient_notice = None;
+                if let Err(code) = self.inventory_guard() {
+                    return Response::refuse(code);
                 }
+                // Every add is an explicit operation, including the defensive
+                // no-ops: one invalidation rule, no branch that quietly keeps a
+                // plan alive.
+                let notice = if self.additions.contains(&attr) {
+                    // Already added: one copy is enough.
+                    Some(NoticeCode::AlreadyAdded)
+                } else if self.removals.contains(&attr) {
+                    // Add on a removed attr cancels the removal; it is not a
+                    // second addition.
+                    self.removals.retain(|removed| removed != &attr);
+                    None
+                } else if self.managed_packages().contains(&attr) {
+                    // Already managed: the desired set already has it.
+                    Some(NoticeCode::AlreadyManaged)
+                } else if is_curated(&attr) {
+                    self.additions.push(attr.clone());
+                    None
+                } else {
+                    // An attr outside the curated catalogue is not a GUI add
+                    // source; it is ignored without changing either set.
+                    None
+                };
+                self.normalize_sets();
                 self.invalidate_selection();
+                self.transient_notice = notice.and_then(|code| notice_for_attr(code, &attr));
+                Response::none()
+            }
+            Event::PackageRemoved(attr) => {
+                self.transient_notice = None;
+                if let Err(code) = self.inventory_guard() {
+                    return Response::refuse(code);
+                }
+                let was_added = self.additions.contains(&attr);
+                let was_managed = self.managed_packages().contains(&attr);
+                if was_added {
+                    // Remove on an addition cancels the addition.
+                    self.additions.retain(|added| added != &attr);
+                }
+                if self.removals.contains(&attr) {
+                    // Already removed.
+                } else if was_managed {
+                    // A managed attr records the removal. This also covers the
+                    // overlap left by an addition that became managed
+                    // externally: one Remove drops the redundant addition and
+                    // records the actual removal, so the desired set loses the
+                    // attr in one click.
+                    self.removals.push(attr.clone());
+                }
+                // A defensive remove for an attr that is not managed is ignored:
+                // nothing outside the inventory may be removed.
+                self.normalize_sets();
+                self.invalidate_selection();
+                self.transient_notice = (!was_added && !was_managed)
+                    .then_some(NoticeCode::NotManaged)
+                    .and_then(|code| notice_for_attr(code, &attr));
                 Response::none()
             }
             Event::SettingAdded(setting) => {
@@ -655,7 +997,13 @@ impl App {
                 if !self.editable() {
                     return Response::refuse(RefusalCode::LayoutNotEditable);
                 }
-                if self.selected.is_empty() && self.settings.is_empty() {
+                if let Err(code) = self.inventory_guard() {
+                    return Response::refuse(code);
+                }
+                // "Never selected anything" is not "explicitly removed
+                // everything": the latter has a non-empty removal set and must
+                // produce a reviewable plan.
+                if !self.has_explicit_changes() && self.settings.is_empty() {
                     return Response::refuse(RefusalCode::EmptySelection);
                 }
                 // A new request is a new identity even when the selection is
@@ -668,9 +1016,12 @@ impl App {
                 self.validation_done = None;
                 self.review = ReviewState::NotReviewed;
                 self.confirmed_for = None;
+                self.applied_current = false;
                 self.step = Step::Plan;
                 Response::intent(Intent::BuildPlan {
                     revision: self.revision,
+                    additions: self.additions.clone(),
+                    removals: self.removals.clone(),
                 })
             }
             Event::PlanBuilt { revision, plan } => {
@@ -685,12 +1036,33 @@ impl App {
                 self.step = Step::Plan;
                 Response::none()
             }
-            Event::PlanFailed { revision, message } => {
+            Event::PlanFailed {
+                revision,
+                kind,
+                message,
+                inventory,
+            } => {
                 if revision != self.revision || self.plan_state != PlanState::Pending {
                     return Response::none();
                 }
-                self.plan = None;
-                self.plan_state = PlanState::Failed(message);
+                if let Some(inventory) = inventory {
+                    self.inventory = InventoryState::Loaded(inventory);
+                    self.inventory_class = InventoryClass::of(&self.inventory);
+                }
+                if kind.refreshes_inventory() {
+                    // The snapshot was replaced by the fresh read, so the plan,
+                    // validation, review and confirmation built on the old one
+                    // cannot stand. The explicit sets stay until the user
+                    // re-checks, exactly as the lifecycle table says.
+                    self.transient_notice = None;
+                    self.invalidate_selection();
+                } else {
+                    self.plan = None;
+                }
+                self.plan_state = PlanState::Failed {
+                    code: kind.code(),
+                    message,
+                };
                 self.step = Step::Plan;
                 Response::none()
             }
@@ -781,23 +1153,44 @@ impl App {
                 Response::none()
             }
             Event::ApplyFinished { revision, result } => {
+                self.transient_notice = None;
                 // Recorded whatever the revision: the write happened, and hiding
                 // that would be a lie about the disk.
                 match result {
                     ApplyResult::Applied {
                         snapshot_id,
                         written,
+                        inventory,
                     } => {
+                        let applied_current = revision == self.revision;
+                        self.log.status = Some(strings::APPLY_SUCCEEDED.to_string());
+                        // What was written is now the managed set. The explicit
+                        // operations have been consumed, so the sets are empty
+                        // and every fact derived from the old revision is void.
+                        self.additions.clear();
+                        self.removals.clear();
+                        if let Some(inventory) = inventory {
+                            self.inventory = InventoryState::Loaded(inventory);
+                        } else {
+                            // A successful apply on an editable layout should
+                            // produce a fresh read. Without one the layout can no
+                            // longer be resolved; keeping the pre-apply snapshot
+                            // would show ownership the disk does not support.
+                            self.inventory = InventoryState::Unknown;
+                        }
+                        self.inventory_class = InventoryClass::of(&self.inventory);
+                        self.invalidate_selection();
                         self.apply = ApplyState::Applied {
                             revision,
                             snapshot_id,
                             written,
                         };
-                        self.log.status = Some(strings::APPLY_SUCCEEDED.to_string());
+                        self.applied_current = applied_current;
                     }
                     ApplyResult::Failed { message } => {
                         self.log.status = Some(strings::APPLY_FAILED.to_string());
                         self.apply = ApplyState::Failed { revision, message };
+                        self.applied_current = false;
                     }
                 }
                 Response::none()
@@ -821,10 +1214,12 @@ impl App {
             Event::HistoryLoaded {
                 generations,
                 snapshots,
+                cross_check,
             } => {
                 self.history = Some(HistoryView {
                     generations,
                     snapshots,
+                    cross_check,
                 });
                 self.step = Step::History;
                 Response::none()
@@ -840,7 +1235,32 @@ impl App {
         }
     }
 
-    /// A selection change makes every derived fact stale.
+    /// Ownership must be known before an explicit operation is accepted.
+    ///
+    /// `Invalid` is fail-closed: no add, no remove, no plan. `Absent` is a
+    /// legitimate editable state with an empty managed set; `NotApplicable` is a
+    /// layout this application may not edit, never an absent sidecar.
+    fn inventory_guard(&self) -> Result<(), RefusalCode> {
+        if !self.editable() {
+            return Err(RefusalCode::LayoutNotEditable);
+        }
+        match &self.inventory {
+            InventoryState::Loaded(Inventory::Valid(_) | Inventory::Absent) => Ok(()),
+            InventoryState::Loaded(Inventory::Invalid(_)) => Err(RefusalCode::InventoryInvalid),
+            InventoryState::NotApplicable => Err(RefusalCode::LayoutNotEditable),
+            InventoryState::Unknown | InventoryState::Pending => Err(RefusalCode::InventoryPending),
+        }
+    }
+
+    /// Keep both explicit sets keyed, sorted and free of duplicates.
+    fn normalize_sets(&mut self) {
+        self.additions.sort_unstable();
+        self.additions.dedup();
+        self.removals.sort_unstable();
+        self.removals.dedup();
+    }
+
+    /// An explicit change makes every derived fact stale.
     fn invalidate_selection(&mut self) {
         self.revision = self.revision.saturating_add(1);
         self.plan = None;
@@ -850,6 +1270,7 @@ impl App {
         self.validation_done = None;
         self.review = ReviewState::NotReviewed;
         self.confirmed_for = None;
+        self.applied_current = false;
     }
 
     /// True when the user has confirmed this exact revision (used by the adapter
@@ -858,6 +1279,23 @@ impl App {
     pub fn confirmed_for(&self) -> Option<u64> {
         self.confirmed_for
     }
+}
+
+/// Build a notice from the shipped catalogue, when it is available.
+fn notice_for_attr(code: NoticeCode, attr: &str) -> Option<Notice> {
+    Catalog::builtin()
+        .ok()
+        .map(|catalog| notice_for(&catalog, code, attr))
+}
+
+/// True when `attr` is an entry in the compiled curated catalogue.
+///
+/// The GUI's Add control only offers curated hits; this is the defensive check
+/// for a hand-sent event. The full Nixpkgs tier is CLI-only and never becomes a
+/// GUI package source.
+fn is_curated(attr: &str) -> bool {
+    nhs_core::catalog::Catalog::builtin()
+        .is_ok_and(|catalog| catalog.entries().iter().any(|entry| entry.attr == attr))
 }
 
 /// What makes two layouts "the same configuration" for plan validity.
@@ -910,6 +1348,9 @@ pub enum Event {
     /// The user (or the window at start-up) asks for detection to run.
     DiscoverRequested,
     Discovered(Discovery),
+    /// `None` means the layout has no NHS sidecar concept; `Some` carries the
+    /// three-state read. Only accepted while a read is pending.
+    InventoryRead(Option<Inventory>),
     DiscoveryFailed(String),
     SearchSubmitted {
         query: String,
@@ -923,7 +1364,12 @@ pub enum Event {
         page: usize,
         pages: usize,
     },
-    PackageToggled(String),
+    /// Add one curated candidate by exact attribute. Not a toggle: a second add
+    /// is a no-op that still invalidates, and removing is its own event.
+    PackageAdded(String),
+    /// Remove one managed attribute from the NHS-managed block. Never uninstalls
+    /// anything and never names an attribute outside the inventory.
+    PackageRemoved(String),
     SettingAdded(Setting),
     SettingRemoved(String),
     PlanRequested,
@@ -933,7 +1379,11 @@ pub enum Event {
     },
     PlanFailed {
         revision: u64,
+        kind: PlanFailureKind,
         message: String,
+        /// The fresh inventory, when the adapter could read one. It replaces the
+        /// snapshot before the refusal is shown.
+        inventory: Option<Inventory>,
     },
     ValidationRequested,
     ValidationFinished {
@@ -958,6 +1408,7 @@ pub enum Event {
     HistoryLoaded {
         generations: Vec<GenerationSummary>,
         snapshots: Vec<SnapshotSummary>,
+        cross_check: GenerationCrossCheck,
     },
     StepRequested(Step),
 }

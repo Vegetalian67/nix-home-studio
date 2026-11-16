@@ -18,10 +18,12 @@ sandbox.__setLang("en");
 
 function base(overrides = {}) {
   return {
-    version: 3,
+    version: sandbox.__stateVersion,
     app: { name: "Nix Home Studio", version: "0.1.0", identifier: "dev.local.nhs.studio" },
     step: "discover",
-    selected: 1,
+    additions: [],
+    removals: [],
+    desired: [],
     reviewed: true,
     busy: null,
     capabilities: { catalog: true, plan: true, validate: true, apply: true },

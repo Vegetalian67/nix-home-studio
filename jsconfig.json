@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"]
+  },
+  "include": [
+    "crates/nhs-gui/dist/**/*.js",
+    "crates/nhs-gui/scripts/**/*.js"
+  ],
+  "exclude": ["upstream", "**/node_modules"]
+}

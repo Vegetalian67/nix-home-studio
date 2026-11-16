@@ -5,13 +5,17 @@
 //! end never sends an intent, a revision or a safety decision — those stay in
 //! `nhs-app`, which is why the UI cannot bypass the review/validation gate.
 
-use nhs_app::{App, ApplyState, Event, LogStream, PlanState, ReviewState, Step};
+use nhs_app::{
+    App, ApplyState, Event, GenerationCrossCheck, InventoryState, LogStream, Notice, PlanState,
+    ReviewState, Step,
+};
+use nhs_core::module::Inventory;
 use serde::Serialize;
 use serde_json::Value;
 
 /// Bumped whenever the shape below changes incompatibly. The front end refuses to
 /// render a version it does not know instead of showing half a state.
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 5;
 
 pub const APP_NAME: &str = "Nix Home Studio";
 pub const APP_IDENTIFIER: &str = "dev.local.nhs.studio";
@@ -25,10 +29,22 @@ pub struct UiState {
     pub switch: SwitchInfo,
     pub discovery: Option<DiscoveryInfo>,
     pub discovery_error: Option<Failure>,
+    /// NHS-managed packages, read-only. `None` when the layout has no sidecar
+    /// concept or the first read has not finished; never an empty stand-in for
+    /// `Absent`.
+    pub inventory: Option<InventoryView>,
     /// What this build can actually do. `false` here is the honest answer for
     /// M6.3: the screens exist in the navigation but are disabled.
     pub capabilities: Capabilities,
-    pub selected: usize,
+    /// Explicit curated additions, sorted by exact attribute.
+    pub additions: Vec<String>,
+    /// Explicit removals from the managed block, sorted by exact attribute.
+    pub removals: Vec<String>,
+    /// The desired set from the current snapshot, for display only. The plan is
+    /// rebuilt from a fresh read and never from this list.
+    pub desired: Vec<String>,
+    /// Conflict explanations for the current package screen. Read-only.
+    pub notices: Vec<NoticeView>,
     /// Why the apply button is not ready, as a code plus the engine's wording.
     pub readiness: Option<Readiness>,
     /// The background job, while one runs. `None` means the window may dispatch.
@@ -46,8 +62,20 @@ pub struct UiState {
 pub struct CatalogView {
     pub query: String,
     pub total: usize,
+    pub page: usize,
+    pub pages: usize,
+    pub per_page: usize,
     pub searched: bool,
     pub hits: Vec<HitView>,
+}
+
+/// The read-only managed inventory. `state` is `valid`, `absent` or `invalid`;
+/// `detail` is the engine's wording for `invalid`, shown verbatim.
+#[derive(Debug, Serialize)]
+pub struct InventoryView {
+    pub state: &'static str,
+    pub packages: Vec<String>,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,13 +85,33 @@ pub struct HitView {
     pub description: String,
     pub category: Option<String>,
     pub license: Option<String>,
-    pub selected: bool,
+    /// True when this attr is in the explicit addition set. The UI offers Add
+    /// and, when already added, Undo add; it never sends a toggle.
+    pub added: bool,
+    /// True when the snapshot lists this attr as managed. The UI shows the
+    /// state instead of an Add control, so a click cannot dispatch a no-op
+    /// that invalidates the current plan.
+    pub managed: bool,
+    /// True when this attr is in the explicit removal set. The UI offers
+    /// Restore, which cancels the removal.
+    pub removed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoticeView {
+    pub code: &'static str,
+    pub attr: String,
+    pub name: Option<String>,
+    pub related_attrs: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PlanView {
     /// `none`, `pending`, `ready` or `failed`.
     pub state: &'static str,
+    /// Present when `state` is `failed`: a stable code for translation plus the
+    /// engine's own wording.
+    pub error: Option<Failure>,
     pub notes: Vec<String>,
     pub files: Vec<FileView>,
 }
@@ -126,6 +174,15 @@ pub struct HistoryView {
     pub reason: &'static str,
     pub generations: Vec<GenerationView>,
     pub snapshots: Vec<SnapshotView>,
+    pub cross_check: CrossCheckView,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CrossCheckView {
+    pub state: &'static str,
+    pub ids: Vec<u32>,
+    pub current: Option<u32>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +260,10 @@ pub struct DiscoveryInfo {
     pub editable: bool,
     pub root: Option<String>,
     pub main_file: Option<String>,
+    /// `homeConfigurations.<user>` attribute for a flake-home layout.
+    pub flake_attr: Option<String>,
+    /// Whether the flake text references `home.nix`; `None` when no flake was read.
+    pub flake_references_home_nix: Option<bool>,
     pub generations: usize,
     /// Why the layout is `unknown`, or `None` for a recognised layout. This is
     /// the engine's own wording and is shown verbatim; the UI does not invent a
@@ -339,14 +400,23 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
                 .unwrap_or_default()
                 .to_string(),
             filters: nhs_core::catalog::Filters::default(),
-            page: 1,
+            page: value
+                .get("page")
+                .and_then(Value::as_u64)
+                .and_then(|page| usize::try_from(page).ok())
+                .unwrap_or(1),
             per_page: 20,
         }),
-        "toggle" => value
+        "add" => value
             .get("attr")
             .and_then(Value::as_str)
-            .map(|attr| Event::PackageToggled(attr.to_string()))
-            .ok_or_else(|| BridgeError::bad_event("`toggle` without `attr`.")),
+            .map(|attr| Event::PackageAdded(attr.to_string()))
+            .ok_or_else(|| BridgeError::bad_event("`add` without `attr`.")),
+        "remove" => value
+            .get("attr")
+            .and_then(Value::as_str)
+            .map(|attr| Event::PackageRemoved(attr.to_string()))
+            .ok_or_else(|| BridgeError::bad_event("`remove` without `attr`.")),
         "plan" => Ok(Event::PlanRequested),
         "validate" => Ok(Event::ValidationRequested),
         "reviewed" => Ok(Event::DiffReviewed),
@@ -397,6 +467,7 @@ pub fn state_of(app: &App) -> UiState {
             code: "discovery_failed",
             detail: detail.to_string(),
         }),
+        inventory: inventory_view(app),
         capabilities: Capabilities {
             // The backend implements all four; whether the window renders them is
             // a front-end concern, kept out of this contract on purpose.
@@ -405,7 +476,10 @@ pub fn state_of(app: &App) -> UiState {
             validate: true,
             apply: true,
         },
-        selected: app.selected().len(),
+        additions: app.additions().to_vec(),
+        removals: app.removals().to_vec(),
+        desired: app.desired_packages(),
+        notices: app.notices().into_iter().map(notice_view).collect(),
         readiness: app.apply_readiness().err().map(|refusal| Readiness {
             code: refusal.code(),
             message: refusal.message(),
@@ -432,6 +506,11 @@ fn discovery_view(app: &App) -> Option<DiscoveryInfo> {
             .layout
             .main_file()
             .map(|path| path.to_string_lossy().into_owned()),
+        flake_attr: match &found.layout {
+            nhs_core::discovery::Layout::FlakeHome { attr, .. } => Some(attr.clone()),
+            _ => None,
+        },
+        flake_references_home_nix: found.flake_references_home_nix,
         generations: found.generations.generations.len(),
         reason: found.layout.reason().map(str::to_string),
         current_generation: found.generations.current,
@@ -449,10 +528,34 @@ fn discovery_view(app: &App) -> Option<DiscoveryInfo> {
     })
 }
 
+fn inventory_view(app: &App) -> Option<InventoryView> {
+    match app.inventory() {
+        InventoryState::Loaded(Inventory::Valid(block)) => Some(InventoryView {
+            state: "valid",
+            packages: block.packages.clone(),
+            detail: None,
+        }),
+        InventoryState::Loaded(Inventory::Absent) => Some(InventoryView {
+            state: "absent",
+            packages: Vec::new(),
+            detail: None,
+        }),
+        InventoryState::Loaded(Inventory::Invalid(problem)) => Some(InventoryView {
+            state: "invalid",
+            packages: Vec::new(),
+            detail: Some(problem.to_string()),
+        }),
+        InventoryState::Unknown | InventoryState::Pending | InventoryState::NotApplicable => None,
+    }
+}
+
 fn catalog_view(app: &App) -> CatalogView {
     CatalogView {
         query: app.catalog().query.clone(),
         total: app.catalog().total,
+        page: app.catalog().page,
+        pages: app.catalog().pages,
+        per_page: app.catalog().per_page,
         searched: app.catalog().searched,
         hits: app
             .catalog()
@@ -464,31 +567,56 @@ fn catalog_view(app: &App) -> CatalogView {
                 description: hit.description.clone(),
                 category: hit.category.clone(),
                 license: hit.license.clone(),
-                selected: app.is_selected(&hit.attr),
+                added: app.is_added(&hit.attr),
+                managed: app.managed_packages().iter().any(|attr| attr == &hit.attr),
+                removed: app.is_removed(&hit.attr),
             })
             .collect(),
     }
 }
 
+fn notice_view(notice: Notice) -> NoticeView {
+    NoticeView {
+        code: notice.code.code(),
+        attr: notice.attr,
+        name: notice.name,
+        related_attrs: notice.related_attrs,
+    }
+}
+
 fn plan_view(app: &App) -> Option<PlanView> {
-    app.plan().map(|plan| PlanView {
+    // A failed request has no plan value but still needs its reason on screen;
+    // a request that was never made has nothing to show.
+    if app.plan().is_none() && *app.plan_state() == PlanState::None {
+        return None;
+    }
+    let error = match app.plan_state() {
+        PlanState::Failed { code, message } => Some(Failure {
+            code,
+            detail: message.clone(),
+        }),
+        PlanState::None | PlanState::Pending | PlanState::Ready => None,
+    };
+    Some(PlanView {
         state: plan_state_name(app.plan_state()),
-        notes: plan.notes.clone(),
-        files: plan
-            .changes
-            .iter()
-            .map(|change| FileView {
-                path: change.path.to_string_lossy().into_owned(),
-                kind: match change.kind {
-                    nhs_core::ChangeKind::Create => "create",
-                    nhs_core::ChangeKind::Replace => "replace",
-                },
-                added: change.added_lines,
-                removed: change.removed_lines,
-                diff: change.unified_diff.clone(),
-                noop: change.is_noop(),
-            })
-            .collect(),
+        error,
+        notes: app.plan().map_or_else(Vec::new, |plan| plan.notes.clone()),
+        files: app.plan().map_or_else(Vec::new, |plan| {
+            plan.changes
+                .iter()
+                .map(|change| FileView {
+                    path: change.path.to_string_lossy().into_owned(),
+                    kind: match change.kind {
+                        nhs_core::ChangeKind::Create => "create",
+                        nhs_core::ChangeKind::Replace => "replace",
+                    },
+                    added: change.added_lines,
+                    removed: change.removed_lines,
+                    diff: change.unified_diff.clone(),
+                    noop: change.is_noop(),
+                })
+                .collect()
+        }),
     })
 }
 
@@ -588,6 +716,20 @@ fn history_view(app: &App) -> Option<HistoryView> {
                 current: generation.current,
             })
             .collect(),
+        cross_check: match &history.cross_check {
+            GenerationCrossCheck::Agree { ids, current } => CrossCheckView {
+                state: "agree",
+                ids: ids.clone(),
+                current: *current,
+                reason: None,
+            },
+            GenerationCrossCheck::Unavailable { reason } => CrossCheckView {
+                state: "unavailable",
+                ids: Vec::new(),
+                current: None,
+                reason: Some(reason.clone()),
+            },
+        },
         snapshots: history
             .snapshots
             .iter()
@@ -606,7 +748,7 @@ fn plan_state_name(state: &PlanState) -> &'static str {
         PlanState::None => "none",
         PlanState::Pending => "pending",
         PlanState::Ready => "ready",
-        PlanState::Failed(_) => "failed",
+        PlanState::Failed { .. } => "failed",
     }
 }
 

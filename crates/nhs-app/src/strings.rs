@@ -46,6 +46,17 @@ pub const LAYOUT_NOT_EDITABLE: &str =
 pub const ALREADY_APPLIED: &str =
     "This exact plan has already been written. Change the selection to make a new one.";
 
+pub const INVENTORY_INVALID: &str =
+    "The NHS-managed package block cannot be read. Adding, removing and planning are disabled \
+     until it is repaired outside this application and re-checked.";
+
+pub const INVENTORY_PENDING: &str =
+    "The package inventory is still being read. Wait for it before adding, removing or planning.";
+
+pub const INVENTORY_CHANGED: &str =
+    "The managed package block changed outside this application, so a package you removed is no \
+     longer listed. Re-check the configuration before planning again.";
+
 pub const NIXOS_READ_ONLY: &str =
     "A NixOS-integrated configuration is shown read-only; this application never edits it.";
 

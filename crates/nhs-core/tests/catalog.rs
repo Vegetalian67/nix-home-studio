@@ -33,6 +33,25 @@ fn catalogue(entries: &str) -> Catalog {
     Catalog::from_toml(&format!("format_version = {FORMAT_VERSION}\n{entries}")).expect("catalogue")
 }
 
+#[test]
+fn catalogue_entry_lookup_is_exact_and_does_not_use_names() {
+    let catalog = catalogue(
+        r#"
+[[entries]]
+attr = "firefox"
+name = "Firefox"
+description = "browser"
+category = "internet"
+"#,
+    );
+    assert_eq!(
+        catalog.entry("firefox").map(|entry| entry.name.as_str()),
+        Some("Firefox")
+    );
+    assert!(catalog.entry("firefox-esr").is_none());
+    assert!(catalog.entry("Firefox").is_none());
+}
+
 /// The shipped catalogue parses, has the documented size, and puts an exact name
 /// match first.
 #[test]

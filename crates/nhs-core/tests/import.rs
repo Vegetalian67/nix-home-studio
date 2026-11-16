@@ -14,7 +14,7 @@
 )]
 
 use nhs_core::edit::validate;
-use nhs_core::import::{inject_sidecar, ImportError, DEFAULT_SIDECAR};
+use nhs_core::import::{inject_sidecar, sidecar_imported, ImportError, DEFAULT_SIDECAR};
 
 const MULTI_LINE: &str = include_str!("fixtures/imports/multi_line.nix");
 const NO_IMPORTS: &str = include_str!("fixtures/imports/no_imports.nix");
@@ -448,5 +448,38 @@ fn an_identifier_named_imports_inside_the_source_is_not_a_declaration() {
     assert!(
         new.contains("inherit (lib.imports) hello;"),
         "the inherit must survive:\n{new}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M7 (hm) WP3.1: read-only confirmation, sharing the injection matcher
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sidecar_imported_is_false_before_and_true_after_injection() {
+    assert!(!sidecar_imported(EMPTY_LIST, DEFAULT_SIDECAR).expect("plain list"));
+    let injected = inject_sidecar(EMPTY_LIST, DEFAULT_SIDECAR).expect("inject");
+    assert!(sidecar_imported(&injected, DEFAULT_SIDECAR).expect("plain list"));
+}
+
+#[test]
+fn sidecar_imported_accepts_an_equivalent_spelling() {
+    assert!(sidecar_imported(ALREADY, DEFAULT_SIDECAR).expect("plain list"));
+    let dotted = "{ pkgs, ... }:\n{\n  imports = [ ./modules/./nhs-packages.nix ];\n}\n";
+    assert!(
+        sidecar_imported(dotted, DEFAULT_SIDECAR).expect("plain list"),
+        "the matcher normalizes `.` segments the same way injection does"
+    );
+}
+
+#[test]
+fn sidecar_imported_refuses_an_unconfirmable_import() {
+    assert!(
+        sidecar_imported(COMPUTED_IMPORT, DEFAULT_SIDECAR).is_err(),
+        "a computed `imports` cannot be confirmed"
+    );
+    assert!(
+        sidecar_imported("this is not a module", DEFAULT_SIDECAR).is_err(),
+        "an unparsable main file cannot be confirmed"
     );
 }

@@ -8,7 +8,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const STATE_VERSION = 3;
+const STATE_VERSION = 5;
 
 // What this build of the window can draw. The backend advertises every capability
 // it implements (catalog, plan, validate, apply); a screen is only reachable once
@@ -233,6 +233,15 @@ function render(state) {
     });
     return;
   }
+  // The fields are part of version 5; older fixture states in tests may omit
+  // them, and an empty set is the honest default (nothing explicit).
+  state = {
+    ...state,
+    additions: state.additions || [],
+    removals: state.removals || [],
+    desired: state.desired || [],
+    notices: state.notices || [],
+  };
 
   const previous = captureFocus();
   const previousStep = last ? last.step : null;
@@ -298,18 +307,24 @@ function render(state) {
     );
     actions.append(refresh);
   } else if (state.step === "catalog") {
+    const changed = state.additions.length + state.removals.length;
+    const editing = packageEditingAllowed(state);
     const plan = focusKey(
       el("button", {
         className: "action",
         type: "button",
-        textContent: t("build_plan", { n: state.selected }),
-        disabled: state.selected === 0,
+        textContent: t("build_plan", { n: state.desired.length }),
+        // A plan needs either an explicit change; without a readable inventory
+        // there is no ownership to change, so the gate stays closed.
+        disabled: changed === 0 || !editing,
         onclick: () => dispatch({ kind: "plan" }),
       }),
       "plan",
     );
     actions.append(plan);
-    if (state.selected === 0) {
+    if (!editing) {
+      actions.append(el("span", { className: "muted", textContent: t("package_locked") }));
+    } else if (changed === 0) {
       actions.append(el("span", { className: "muted", textContent: t("no_selection") }));
     }
   } else if (state.step === "confirm") {
@@ -376,7 +391,7 @@ function render(state) {
       : t("footer_ready");
   document.getElementById("status").textContent = t("footer", {
     step: t(`step_${state.step}`) || state.step,
-    selected: state.selected,
+    selected: state.desired.length,
     mode,
   });
 
@@ -424,6 +439,148 @@ function renderContent(state, panel) {
   }
 }
 
+// Add and Remove need an editable layout and a readable inventory. A pending,
+// missing or invalid read is not "no packages yet", so the window offers no
+// action until it knows what NHS owns.
+function packageEditingAllowed(state) {
+  const discovery = state.discovery;
+  if (!discovery || !discovery.editable) return false;
+  return !!state.inventory && state.inventory.state !== "invalid";
+}
+
+function renderNotices(state, panel) {
+  const notices = state.notices || [];
+  if (notices.length === 0) return;
+  panel.append(el("h3", { textContent: t("notices_heading") }));
+  const list = el("ul", { className: "notices", "aria-label": t("notices_heading") });
+  for (const notice of notices) {
+    const related = (notice.related_attrs || []).join(", ");
+    list.append(
+      el("li", {
+        textContent: t(`notice_${notice.code}`, {
+          attr: notice.attr,
+          name: notice.name || notice.attr,
+          related,
+        }),
+      }),
+    );
+  }
+  panel.append(list);
+}
+
+// Read-only list of the packages the NHS sidecar says it manages.
+// Rendered before search results so it stays put when the query changes.
+function renderInventory(state, panel) {
+  const inventory = state.inventory;
+  if (!inventory) {
+    // Editing is locked until a read completes. Keep a direct way to ask for
+    // one, including after an apply whose fresh read produced nothing.
+    if (state.discovery && state.discovery.editable) {
+      panel.append(
+        el("p", { className: "muted", textContent: t("inventory_unavailable_hint") }),
+        el("div", { className: "panel-actions-inline" }, [
+          focusKey(
+            el("button", {
+              className: "ghost",
+              type: "button",
+              textContent: t("inventory_recheck"),
+              onclick: () => dispatch({ kind: "discover" }),
+            }),
+            "inventory-recheck",
+          ),
+        ]),
+      );
+    }
+    return;
+  }
+  panel.append(el("h3", { textContent: t("inventory_heading") }));
+  if (inventory.state === "invalid") {
+    const box = el("div", { className: "notice error" }, [
+      el("h3", { textContent: t("inventory_invalid_title") }),
+      el("p", { textContent: t("inventory_invalid_desc") }),
+    ]);
+    if (inventory.detail) {
+      box.append(el("p", { className: "muted", textContent: inventory.detail }));
+    }
+    const recheck = focusKey(
+      el("button", {
+        className: "action",
+        type: "button",
+        textContent: t("inventory_recheck"),
+        onclick: () => dispatch({ kind: "discover" }),
+      }),
+      "inventory-recheck",
+    );
+    box.append(el("div", { className: "panel-actions-inline" }, [recheck]));
+    // A read failure is a state the user must act on, not a quiet line.
+    box.setAttribute("role", "alert");
+    panel.append(box);
+    return;
+  }
+  if (inventory.packages.length === 0) {
+    panel.append(
+      el("p", {
+        className: "muted",
+        textContent: t(inventory.state === "absent" ? "inventory_absent" : "inventory_empty"),
+      }),
+    );
+  } else {
+    panel.append(
+      el("p", { textContent: t("inventory_count", { n: inventory.packages.length }) }),
+    );
+    panel.append(el("p", { className: "muted", textContent: t("inventory_remove_note") }));
+    const removed = new Set(state.removals || []);
+    const list = el("ul", { className: "managed", "aria-label": t("inventory_heading") });
+    for (const attr of inventory.packages) {
+      const isRemoved = removed.has(attr);
+      const row = el("li", { className: isRemoved ? "managed-row removed" : "managed-row" }, [
+        el("span", { textContent: attr }),
+        el("span", {
+          className: "muted",
+          textContent: isRemoved ? t("package_removed") : "",
+        }),
+      ]);
+      const button = focusKey(
+        el("button", {
+          className: isRemoved ? "ghost" : "action",
+          type: "button",
+          textContent: isRemoved ? t("package_restore") : t("package_remove"),
+          onclick: () =>
+            dispatch(
+              isRemoved
+                ? { kind: "add", attr }
+                : { kind: "remove", attr },
+            ),
+        }),
+        isRemoved ? `restore:${attr}` : `remove:${attr}`,
+      );
+      row.append(button);
+      list.append(row);
+    }
+    panel.append(list);
+    if (state.additions.length + state.removals.length > 0) {
+      panel.append(
+        el("p", { className: "muted", textContent: t("desired_count", { n: state.desired.length }) }),
+      );
+    }
+  }
+  // A re-read is how an explicit removal is reconciled after the sidecar was
+  // edited elsewhere, so it stays reachable without leaving the catalogue.
+  panel.append(
+    el("div", { className: "panel-actions-inline" }, [
+      focusKey(
+        el("button", {
+          className: "ghost",
+          type: "button",
+          textContent: t("inventory_recheck"),
+          onclick: () => dispatch({ kind: "discover" }),
+        }),
+        "inventory-recheck",
+      ),
+    ]),
+  );
+}
+
 function renderCatalog(state, panel) {
   panel.append(el("h2", { textContent: t("catalog_heading") }));
 
@@ -436,7 +593,7 @@ function renderCatalog(state, panel) {
     }),
     "query",
   );
-  const submit = () => dispatch({ kind: "search", query: input.value });
+  const submit = () => dispatch({ kind: "search", query: input.value, page: 1 });
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") submit();
   });
@@ -456,6 +613,9 @@ function renderCatalog(state, panel) {
   );
   panel.append(el("p", { className: "muted", textContent: t("search_hint") }));
 
+  renderInventory(state, panel);
+  renderNotices(state, panel);
+
   if (!state.catalog.searched) return;
 
   if (state.catalog.hits.length === 0) {
@@ -469,25 +629,59 @@ function renderCatalog(state, panel) {
   }, [
     el("thead", {}, [
       el("tr", {}, [
-        el("th", { textContent: "", scope: "col" }),
+        el("th", { textContent: t("package_action"), scope: "col" }),
         el("th", { textContent: t("catalog_heading"), scope: "col" }),
         el("th", { textContent: t("licence"), scope: "col" }),
       ]),
     ]),
   ]);
   const body = el("tbody");
+  // No readable inventory means no ownership to change: the table still shows
+  // what the catalogue has, but the action cell carries no control.
+  const editing = packageEditingAllowed(state);
   for (const hit of state.catalog.hits) {
-    const id = `pkg-${hit.attr}`;
-    const box = focusKey(
-      el("input", { type: "checkbox", checked: hit.selected, id }),
-      `pkg:${hit.attr}`,
-    );
-    box.addEventListener("change", () => dispatch({ kind: "toggle", attr: hit.attr }));
+    // Add and Remove are different operations. An added candidate is undone
+    // with a Remove event, which drops the addition; no toggle event exists.
+    // A managed candidate has no Add control: the app would recognise it as a
+    // no-op and still invalidate the plan, so the state is shown instead. A
+    // removed candidate is restored with an Add event, which cancels the
+    // removal without creating an addition.
+    let action;
+    if (!editing) {
+      action = el("span", { className: "muted", textContent: t("package_locked_short") });
+    } else if (hit.removed) {
+      action = focusKey(
+        el("button", {
+          className: "ghost",
+          type: "button",
+          textContent: t("package_restore"),
+          onclick: () => dispatch({ kind: "add", attr: hit.attr }),
+        }),
+        `catalog-restore:${hit.attr}`,
+      );
+    } else if (hit.managed) {
+      action = el("span", { className: "muted", textContent: t("package_managed") });
+    } else {
+      action = focusKey(
+        el("button", {
+          className: hit.added ? "ghost" : "action",
+          type: "button",
+          textContent: hit.added ? t("package_undo_add") : t("package_add"),
+          onclick: () =>
+            dispatch(
+              hit.added
+                ? { kind: "remove", attr: hit.attr }
+                : { kind: "add", attr: hit.attr },
+            ),
+        }),
+        hit.added ? `undo-add:${hit.attr}` : `add:${hit.attr}`,
+      );
+    }
     body.append(
       el("tr", {}, [
-        el("td", {}, [box]),
+        el("td", {}, [action]),
         el("td", {}, [
-          el("label", { htmlFor: id, textContent: hit.name }),
+          el("span", { textContent: hit.name }),
           el("div", {
             className: "muted",
             textContent: `${hit.description} · ${hit.category || t("uncategorised")}`,
@@ -499,8 +693,53 @@ function renderCatalog(state, panel) {
   }
   table.append(body);
   panel.append(table);
+
+  const page = state.catalog.page || 1;
+  const pages = state.catalog.pages || 1;
+  const total = state.catalog.total || 0;
   panel.append(
-    el("p", { className: "muted", textContent: t("selected_count", { n: state.selected }) }),
+    el("p", {
+      className: "muted",
+      textContent: t("catalog_page", { page, pages, total }),
+    }),
+  );
+  if (pages > 1) {
+    panel.append(
+      el("div", { className: "row" }, [
+        focusKey(
+          el("button", {
+            className: "ghost",
+            type: "button",
+            textContent: t("catalog_prev"),
+            disabled: page <= 1,
+            onclick: () =>
+              dispatch({ kind: "search", query: state.catalog.query, page: page - 1 }),
+          }),
+          "catalog-prev",
+        ),
+        focusKey(
+          el("button", {
+            className: "ghost",
+            type: "button",
+            textContent: t("catalog_next"),
+            disabled: page >= pages,
+            onclick: () =>
+              dispatch({ kind: "search", query: state.catalog.query, page: page + 1 }),
+          }),
+          "catalog-next",
+        ),
+      ]),
+    );
+  }
+
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: t("changes_count", {
+        a: state.additions.length,
+        r: state.removals.length,
+      }),
+    }),
   );
 }
 
@@ -515,6 +754,25 @@ function renderPlan(state, panel) {
   }
   if (state.plan.state === "pending") {
     panel.append(el("p", { textContent: t("plan_pending") }));
+    return;
+  }
+  if (state.plan.state === "failed") {
+    const error = state.plan.error;
+    const box = el("div", { className: "notice error" }, [
+      el("h3", { textContent: t("plan_failed_title") }),
+    ]);
+    if (error) {
+      box.append(
+        el("p", {
+          textContent: translated(`plan_error_${error.code}`, t("plan_failed_desc")),
+        }),
+      );
+      box.append(el("p", { className: "muted", textContent: error.detail }));
+    } else {
+      box.append(el("p", { textContent: t("plan_failed_desc") }));
+    }
+    box.setAttribute("role", "alert");
+    panel.append(box);
     return;
   }
 
@@ -540,6 +798,13 @@ function renderPlan(state, panel) {
       panel.append(el("pre", { className: "diff", textContent: file.diff }));
     }
   }
+
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: t("plan_backup_note"),
+    }),
+  );
 
   for (const note of state.plan.notes) {
     panel.append(el("p", { className: "muted", textContent: `${t("note")}: ${note}` }));
@@ -573,6 +838,33 @@ function renderLogLines(state, panel) {
       textContent: shown.map((line) => `[${line.stream}] ${line.text}`).join("\n"),
     }),
   );
+}
+
+function validationLocationStep(report, discovery) {
+  if (!report.location) return null;
+  const location = report.location;
+  const root = discovery && discovery.root ? discovery.root.replace(/\/+$/, "") : null;
+  if (root && (location === root || location.startsWith(`${root}/`))) {
+    return { key: "validation_next_step", location };
+  }
+
+  if (report.scratch) {
+    const scratch = report.scratch.replace(/\/+$/, "");
+    const copyRoot = scratch.endsWith("/root") ? scratch : `${scratch}/root`;
+    if (location.startsWith(`${copyRoot}/`)) {
+      if (root) {
+        return {
+          key: "validation_next_step",
+          location: `${root}/${location.slice(copyRoot.length + 1)}`,
+        };
+      }
+      return { key: "validation_next_step_copy", location };
+    }
+    if (location.startsWith(`${scratch}/`)) {
+      return { key: "validation_next_step_copy", location };
+    }
+  }
+  return { key: "validation_next_step_outside", location };
 }
 
 function renderValidation(state, panel) {
@@ -629,8 +921,14 @@ function renderValidation(state, panel) {
     block.append(el("p", { textContent: `${t("validation_hint")}: ${hint}` }));
   }
   if (report.location) {
+    const step = validationLocationStep(report, state.discovery);
     block.append(
       el("p", { className: "muted", textContent: `${t("validation_location")}: ${report.location}` }),
+    );
+    block.append(
+      el("p", {
+        textContent: t(step.key, { location: step.location }),
+      }),
     );
   }
   if (report.scratch) {
@@ -740,6 +1038,29 @@ function renderHistory(state, panel) {
     }
     table.append(body);
     panel.append(table);
+  }
+
+  if (history.cross_check) {
+    if (history.cross_check.state === "agree") {
+      panel.append(
+        el("p", {
+          className: "muted",
+          textContent: t("history_cross_check_agree", {
+            ids: history.cross_check.ids.join(", ") || "—",
+            current: history.cross_check.current ?? "—",
+          }),
+        }),
+      );
+    } else {
+      panel.append(
+        el("p", {
+          className: "muted",
+          textContent: t("history_cross_check_unavailable", {
+            reason: history.cross_check.reason || t("history_cross_check_unknown"),
+          }),
+        }),
+      );
+    }
   }
 
   panel.append(
@@ -871,6 +1192,25 @@ function renderDiscover(state, panel) {
     ]),
   ]);
   panel.append(table);
+
+  if (found.kind === "flake-home") {
+    panel.append(el("h3", { textContent: t("flake_assessment_heading") }));
+    panel.append(
+      el("p", {
+        textContent: t("flake_attr", { attr: found.flake_attr || t("none") }),
+      }),
+    );
+    const references =
+      found.flake_references_home_nix === true
+        ? t("flake_yes")
+        : found.flake_references_home_nix === false
+          ? t("flake_no")
+          : t("flake_unknown");
+    panel.append(
+      el("p", { textContent: t("flake_references_home_nix", { value: references }) }),
+    );
+    panel.append(el("p", { className: "muted", textContent: t("flake_m8_boundary") }));
+  }
 
   if (found.generations > 0) {
     panel.append(el("p", { className: "muted", textContent: t("generation_resolution_note") }));

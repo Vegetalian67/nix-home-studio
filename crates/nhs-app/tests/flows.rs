@@ -17,16 +17,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nhs_app::{
-    strings, App, ApplyResult, ApplyState, Event, Intent, LogStream, PackageHit, PlanState,
-    RefusalCode, ReviewState, SnapshotSummary, Step, MAX_LOG_LINES,
+    conflict_notices, strings, App, ApplyResult, ApplyState, Event, Intent, InventoryState,
+    LogStream, NoticeCode, PackageHit, PlanState, RefusalCode, ReviewState, SnapshotSummary, Step,
+    MAX_LOG_LINES,
 };
-use nhs_core::catalog::Filters;
+use nhs_core::catalog::{Catalog, Filters, FORMAT_VERSION};
 use nhs_core::classify::{Diagnosis, ErrorKind};
 use nhs_core::discovery::{Discovery, GenerationLink, GenerationState, Layout};
 use nhs_core::edit::{ChangeKind, FileChange, Plan};
 use nhs_core::validation::ValidationReport;
-use nhs_core::SettingValue;
 use nhs_core::Sha256;
+use nhs_core::{Inventory, InventoryProblem, ManagedBlock, SettingValue};
 
 // -- fixtures ---------------------------------------------------------------
 
@@ -34,6 +35,7 @@ fn discovery(layout: Layout) -> Discovery {
     Discovery {
         layout,
         attempts: Vec::new(),
+        flake_references_home_nix: None,
         generations: GenerationState {
             generations: Vec::new(),
             current: None,
@@ -42,11 +44,13 @@ fn discovery(layout: Layout) -> Discovery {
 }
 
 fn flake_home() -> Discovery {
-    discovery(Layout::FlakeHome {
+    let mut found = discovery(Layout::FlakeHome {
         root: PathBuf::from("/home/tester/dotfiles"),
         main_file: PathBuf::from("/home/tester/dotfiles/home.nix"),
         attr: "tester".to_string(),
-    })
+    });
+    found.flake_references_home_nix = Some(true);
+    found
 }
 
 fn classic_home() -> Discovery {
@@ -99,6 +103,20 @@ fn plan() -> Plan {
     }
 }
 
+/// A plan whose only change creates the sidecar from nothing.
+fn create_plan() -> Plan {
+    let mut file = change("/home/tester/.config/home-manager/modules/nhs-packages.nix");
+    file.kind = ChangeKind::Create;
+    file.expected_sha256 = None;
+    file.old_text = String::new();
+    file.unified_diff = "--- /dev/null\n+++ b\n+new\n".to_string();
+    file.removed_lines = 0;
+    Plan {
+        changes: vec![file],
+        notes: Vec::new(),
+    }
+}
+
 fn validation(success: bool) -> ValidationReport {
     ValidationReport {
         success,
@@ -127,6 +145,32 @@ fn hit(attr: &str) -> PackageHit {
     }
 }
 
+fn hit_named(attr: &str, name: &str) -> PackageHit {
+    let mut hit = hit(attr);
+    hit.name = name.to_string();
+    hit
+}
+
+fn search_hits(app: &mut App, hits: Vec<PackageHit>) {
+    app.handle(Event::SearchSubmitted {
+        query: String::new(),
+        filters: Filters::default(),
+        page: 1,
+        per_page: 20,
+    });
+    app.handle(Event::SearchResults {
+        total: hits.len(),
+        hits,
+        page: 1,
+        pages: 1,
+    });
+}
+
+fn notice_catalog(entries: &str) -> Catalog {
+    Catalog::from_toml(&format!("format_version = {FORMAT_VERSION}\n{entries}"))
+        .expect("synthetic notice catalogue")
+}
+
 /// Ask for a validation and return the attempt number the app assigned.
 fn request_validation(app: &mut App) -> u64 {
     let response = app.handle(Event::ValidationRequested);
@@ -145,11 +189,44 @@ fn finish_validation(app: &mut App, attempt: u64, success: bool) {
     });
 }
 
+/// Load an `Absent` inventory when the test has not supplied one. These flows
+/// use an editable layout with no sidecar, so there is nothing managed yet.
+fn ensure_inventory(app: &mut App) {
+    if matches!(
+        app.inventory(),
+        InventoryState::Pending | InventoryState::Unknown
+    ) {
+        app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+    }
+}
+
+/// Add one curated attribute, failing loudly if the state machine refused.
+fn add(app: &mut App, attr: &str) {
+    ensure_inventory(app);
+    let response = app.handle(Event::PackageAdded(attr.to_string()));
+    assert!(
+        response.refusal.is_none(),
+        "add {attr}: {:?}",
+        response.refusal
+    );
+}
+
+/// Remove one managed attribute, failing loudly if the state machine refused.
+fn remove(app: &mut App, attr: &str) {
+    ensure_inventory(app);
+    let response = app.handle(Event::PackageRemoved(attr.to_string()));
+    assert!(
+        response.refusal.is_none(),
+        "remove {attr}: {:?}",
+        response.refusal
+    );
+}
+
 /// Drive the app to a plan that is built and validated successfully.
 fn app_with_plan(success: bool) -> App {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -171,11 +248,13 @@ fn the_initial_state_is_discover_and_nothing_is_editable_yet() {
     assert_eq!(app.apply_readiness(), Err(RefusalCode::LayoutNotEditable));
 
     let response = app.handle(Event::Discovered(classic_home()));
-    assert!(
-        response.intents.is_empty(),
-        "discovery is a report, not work"
+    assert_eq!(
+        response.intents,
+        vec![Intent::ReadInventory],
+        "discovery is followed by a read-only inventory of the sidecar"
     );
     assert!(response.refusal.is_none());
+    assert_eq!(app.inventory(), &InventoryState::Pending);
     assert_eq!(app.step(), Step::Discover);
     assert!(app.editable());
     assert_eq!(
@@ -259,6 +338,7 @@ fn searching_only_produces_an_intent() {
 fn an_empty_selection_cannot_build_a_plan() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
+    ensure_inventory(&mut app);
 
     let response = app.handle(Event::PlanRequested);
     assert!(response.intents.is_empty());
@@ -278,7 +358,7 @@ fn changing_the_selection_invalidates_the_plan_and_the_validation() {
     assert!(app.validation().is_some());
     let before = app.revision();
 
-    app.handle(Event::PackageToggled("ripgrep".to_string()));
+    add(&mut app, "ripgrep");
 
     assert!(app.revision() > before, "the revision must move");
     assert!(app.plan().is_none(), "the old plan is gone");
@@ -320,7 +400,7 @@ fn a_plan_must_exist_and_be_finished_before_validation() {
     );
 
     // A plan that is still being built is not validatable either.
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     let response = app.handle(Event::ValidationRequested);
     assert_eq!(
@@ -514,6 +594,7 @@ fn history_keeps_generations_and_snapshots_apart_and_read_only() {
             outcome: "applied".to_string(),
             files: 2,
         }],
+        cross_check: Default::default(),
     });
 
     let history = app.history().expect("history");
@@ -543,6 +624,7 @@ fn apply_success_and_failure_land_in_different_states() {
         result: ApplyResult::Applied {
             snapshot_id: "snap-1".to_string(),
             written: vec![PathBuf::from("/home/tester/.config/home-manager/home.nix")],
+            inventory: None,
         },
     });
     match app.apply() {
@@ -581,12 +663,12 @@ fn apply_success_and_failure_land_in_different_states() {
     );
 }
 
-/// The same plan must not be written twice by walking back to the confirmation
-/// screen: plan, validation and review all still match, so only an explicit
-/// already-applied check stops it.
+/// A successful apply consumes the plan and the explicit sets: walking back to
+/// the confirmation screen cannot authorise a second write.
 #[test]
-fn the_same_plan_cannot_be_applied_twice() {
+fn a_written_plan_cannot_be_applied_again() {
     let mut app = app_with_plan(true);
+    let applied_revision = app.revision();
     app.handle(Event::DiffReviewed);
     app.handle(Event::ConfirmationRequested);
     app.handle(Event::ApplyConfirmed);
@@ -595,8 +677,16 @@ fn the_same_plan_cannot_be_applied_twice() {
         result: ApplyResult::Applied {
             snapshot_id: "snap-1".to_string(),
             written: vec![PathBuf::from("/home/tester/.config/home-manager/home.nix")],
+            inventory: None,
         },
     });
+
+    assert!(
+        app.additions().is_empty() && app.removals().is_empty(),
+        "a successful apply consumes both explicit sets"
+    );
+    assert!(app.revision() > applied_revision, "the revision moves");
+    assert!(app.plan().is_none(), "the written plan is not reusable");
 
     let reopen = app.handle(Event::ConfirmationRequested);
     assert!(
@@ -616,8 +706,11 @@ fn the_same_plan_cannot_be_applied_twice() {
     );
 
     // A new selection is a new revision and may be applied once it is planned,
-    // validated and reviewed again.
-    app.handle(Event::PackageToggled("ripgrep".to_string()));
+    // validated and reviewed again. Without a post-apply read the inventory is
+    // unknown, so the window re-checks before editing.
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+    add(&mut app, "ripgrep");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -644,12 +737,13 @@ fn a_late_apply_result_is_recorded_rather_than_dropped() {
     app.handle(Event::ApplyConfirmed);
     let applied_for = app.revision();
 
-    app.handle(Event::PackageToggled("ripgrep".to_string()));
+    add(&mut app, "ripgrep");
     app.handle(Event::ApplyFinished {
         revision: applied_for,
         result: ApplyResult::Applied {
             snapshot_id: "snap-late".to_string(),
             written: Vec::new(),
+            inventory: None,
         },
     });
     match app.apply() {
@@ -728,10 +822,11 @@ fn settings_are_part_of_the_selection_and_invalidate_it_too() {
         value: SettingValue::Bool(true),
         scope: nhs_core::Scope::Home,
     }));
-    assert_eq!(app.selected().len(), 0);
+    assert_eq!(app.additions().len(), 0);
     assert_eq!(app.settings().len(), 1);
 
     // A setting alone is enough to plan.
+    ensure_inventory(&mut app);
     let response = app.handle(Event::PlanRequested);
     assert_eq!(response.intents.len(), 1);
 
@@ -809,18 +904,18 @@ fn the_app_layer_has_no_filesystem_process_or_toolkit_dependency() {
 fn a_late_plan_for_the_same_selection_cannot_replace_the_reviewed_one() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
 
     // Plan A.
     let response = app.handle(Event::PlanRequested);
     let plan_a = match response.intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
         other => panic!("expected BuildPlan, got {other:?}"),
     };
     // Plan B, same selection.
     let response = app.handle(Event::PlanRequested);
     let plan_b = match response.intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
         other => panic!("expected BuildPlan, got {other:?}"),
     };
     assert_ne!(plan_a, plan_b, "two requests must have two identities");
@@ -860,13 +955,13 @@ fn a_late_plan_for_the_same_selection_cannot_replace_the_reviewed_one() {
 fn a_late_plan_failure_for_an_old_request_is_ignored() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     let first = match app.handle(Event::PlanRequested).intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
         other => panic!("expected BuildPlan, got {other:?}"),
     };
     let second = match app.handle(Event::PlanRequested).intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
         other => panic!("expected BuildPlan, got {other:?}"),
     };
     app.handle(Event::PlanBuilt {
@@ -876,7 +971,9 @@ fn a_late_plan_failure_for_an_old_request_is_ignored() {
 
     app.handle(Event::PlanFailed {
         revision: first,
+        kind: nhs_app::PlanFailureKind::Other,
         message: "hand-modified block".to_string(),
+        inventory: None,
     });
     assert_eq!(
         app.plan_state(),
@@ -891,9 +988,9 @@ fn a_late_plan_failure_for_an_old_request_is_ignored() {
 fn a_duplicate_plan_result_is_ignored() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     let request = match app.handle(Event::PlanRequested).intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
         other => panic!("expected BuildPlan, got {other:?}"),
     };
     let mut first = plan();
@@ -921,7 +1018,7 @@ fn a_duplicate_plan_result_is_ignored() {
 fn validation_results_are_ordered_by_attempt() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -954,7 +1051,7 @@ fn validation_results_are_ordered_by_attempt() {
 fn a_validation_result_without_a_request_is_ignored() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -1010,9 +1107,9 @@ fn rediscovery_invalidates_a_plan_only_when_the_layout_moved() {
 fn a_pending_plan_is_invalidated_by_a_layout_change() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     let stale = match app.handle(Event::PlanRequested).intents.first() {
-        Some(Intent::BuildPlan { revision }) => *revision,
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
         other => panic!("expected BuildPlan, got {other:?}"),
     };
     assert_eq!(app.plan_state(), &PlanState::Pending);
@@ -1040,7 +1137,7 @@ fn a_pending_plan_is_invalidated_by_a_layout_change() {
 fn a_different_flake_attribute_invalidates_the_plan() {
     let mut app = App::new();
     app.handle(Event::Discovered(flake_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -1069,7 +1166,7 @@ fn a_different_flake_attribute_invalidates_the_plan() {
 fn a_duplicate_validation_result_is_ignored() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -1105,7 +1202,7 @@ fn a_duplicate_validation_result_is_ignored() {
 fn reviewing_before_validating_survives_the_validation() {
     let mut app = App::new();
     app.handle(Event::Discovered(classic_home()));
-    app.handle(Event::PackageToggled("firefox".to_string()));
+    add(&mut app, "firefox");
     app.handle(Event::PlanRequested);
     app.handle(Event::PlanBuilt {
         revision: app.revision(),
@@ -1132,7 +1229,7 @@ fn reviewing_before_validating_survives_the_validation() {
     // A *new plan* still clears everything, review included.
     let mut app = app_with_plan(true);
     app.handle(Event::DiffReviewed);
-    app.handle(Event::PackageToggled("ripgrep".to_string()));
+    add(&mut app, "ripgrep");
     assert_eq!(app.review(), ReviewState::NotReviewed);
 }
 
@@ -1175,4 +1272,928 @@ fn a_re_detection_that_moves_the_layout_voids_the_plan() {
     app.handle(Event::Discovered(flake_home()));
     assert!(app.plan().is_none());
     assert_eq!(app.apply_readiness(), Err(RefusalCode::NoPlan));
+}
+
+// -- 9. read-only inventory (M7-hm WP3.1) ----------------------------------
+
+fn managed(packages: &[&str]) -> Inventory {
+    Inventory::Valid(ManagedBlock {
+        packages: packages.iter().map(|name| (*name).to_string()).collect(),
+    })
+}
+
+#[test]
+fn discovery_requests_an_inventory_read_and_accepts_it() {
+    let mut app = App::new();
+    let response = app.handle(Event::Discovered(classic_home()));
+    assert_eq!(response.intents, vec![Intent::ReadInventory]);
+    assert_eq!(app.inventory(), &InventoryState::Pending);
+
+    let response = app.handle(Event::InventoryRead(Some(managed(&["firefox", "ripgrep"]))));
+    assert!(response.intents.is_empty());
+    match app.inventory() {
+        InventoryState::Loaded(Inventory::Valid(block)) => {
+            assert_eq!(block.packages, vec!["firefox", "ripgrep"]);
+        }
+        other => panic!("expected Loaded(Valid), got {other:?}"),
+    }
+}
+
+#[test]
+fn a_late_inventory_read_cannot_replace_the_current_one() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+    app.handle(Event::InventoryRead(Some(managed(&["stale"]))));
+    match app.inventory() {
+        InventoryState::Loaded(Inventory::Valid(block)) => {
+            assert_eq!(block.packages, vec!["firefox"]);
+        }
+        other => panic!("expected the first read, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_uneditable_layout_is_not_applicable_not_absent() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(profile_only()));
+    app.handle(Event::InventoryRead(None));
+    assert_eq!(app.inventory(), &InventoryState::NotApplicable);
+
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+    assert_eq!(
+        app.inventory(),
+        &InventoryState::Loaded(Inventory::Absent),
+        "an editable layout with no sidecar is a different fact"
+    );
+}
+
+#[test]
+fn an_invalid_inventory_is_kept_verbatim() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(Inventory::Invalid(
+        InventoryProblem::NotImported,
+    ))));
+    match app.inventory() {
+        InventoryState::Loaded(Inventory::Invalid(InventoryProblem::NotImported)) => {}
+        other => panic!("expected Loaded(Invalid), got {other:?}"),
+    }
+}
+
+#[test]
+fn a_layout_change_drops_the_previous_inventory() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+
+    let response = app.handle(Event::Discovered(flake_home()));
+    assert_eq!(response.intents, vec![Intent::ReadInventory]);
+    assert_eq!(app.inventory(), &InventoryState::Pending);
+
+    app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+    assert_eq!(app.inventory(), &InventoryState::Loaded(Inventory::Absent));
+}
+
+#[test]
+fn discovery_failure_clears_the_inventory() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+    app.handle(Event::DiscoveryFailed("boom".to_string()));
+    assert_eq!(app.inventory(), &InventoryState::Unknown);
+}
+
+#[test]
+fn reading_the_inventory_does_not_invalidate_a_plan() {
+    let mut app = app_with_plan(true);
+    let revision = app.revision();
+    let attempt = app.validation_attempt();
+
+    let response = app.handle(Event::Discovered(classic_home()));
+    assert_eq!(response.intents, vec![Intent::ReadInventory]);
+    // Same shape as the plan was built on: no create/rewrite change, so the
+    // plan is still the one the user reviewed.
+    app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+
+    assert_eq!(app.revision(), revision, "the inventory is not a selection");
+    assert_eq!(app.validation_attempt(), attempt);
+    assert_eq!(app.plan_state(), &PlanState::Ready);
+}
+
+// -- 10. explicit add and remove (M7-hm WP3.2) ------------------------------
+
+fn app_with_managed(packages: &[&str]) -> App {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(packages))));
+    app
+}
+
+#[test]
+fn add_and_remove_are_separate_operations() {
+    let mut app = app_with_managed(&["firefox"]);
+
+    add(&mut app, "ripgrep");
+    assert_eq!(app.additions(), ["ripgrep".to_string()]);
+    assert!(app.removals().is_empty());
+    assert!(app.is_added("ripgrep"));
+    assert!(!app.is_removed("ripgrep"));
+
+    remove(&mut app, "firefox");
+    assert_eq!(app.removals(), ["firefox".to_string()]);
+    assert!(app.is_removed("firefox"));
+
+    // Adding a removed attr cancels the removal; it is not a second addition.
+    add(&mut app, "firefox");
+    assert!(app.removals().is_empty(), "the removal is cancelled");
+    assert!(
+        !app.is_added("firefox"),
+        "a managed attr is not an addition"
+    );
+
+    // Removing an added attr cancels the addition.
+    remove(&mut app, "ripgrep");
+    assert!(app.additions().is_empty(), "the addition is cancelled");
+    assert!(app.removals().is_empty(), "nothing was managed to remove");
+}
+
+#[test]
+fn a_repeated_add_keeps_one_copy() {
+    let mut app = app_with_managed(&[]);
+    add(&mut app, "firefox");
+    add(&mut app, "firefox");
+    assert_eq!(app.additions(), ["firefox".to_string()]);
+}
+
+#[test]
+fn adding_a_managed_or_uncurated_attr_changes_no_set() {
+    let mut app = app_with_managed(&["firefox"]);
+    add(&mut app, "firefox");
+    assert!(
+        app.additions().is_empty(),
+        "already managed is not an addition"
+    );
+
+    add(&mut app, "not-a-curated-attribute");
+    assert!(
+        app.additions().is_empty(),
+        "the GUI has no package source outside the curated catalogue"
+    );
+}
+
+#[test]
+fn removing_an_unmanaged_or_uncurated_attr_changes_no_set() {
+    let mut app = app_with_managed(&["firefox"]);
+    remove(&mut app, "firefox-bin");
+    assert!(app.removals().is_empty(), "an exact attr is required");
+    remove(&mut app, "firefox");
+    assert_eq!(app.removals(), ["firefox".to_string()]);
+    remove(&mut app, "firefox");
+    assert_eq!(app.removals(), ["firefox".to_string()], "still one copy");
+}
+
+#[test]
+fn every_explicit_operation_invalidates_the_derived_state() {
+    let mut app = app_with_plan(true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let before = app.revision();
+
+    // A no-op add still counts as one rule: the revision moves and the plan,
+    // validation, review and confirmation cannot outlive it.
+    add(&mut app, "firefox");
+
+    assert!(app.revision() > before, "the revision must move");
+    assert!(app.plan().is_none(), "the old plan is gone");
+    assert_eq!(app.plan_state(), &PlanState::None);
+    assert!(app.validation().is_none());
+    assert_eq!(app.review(), ReviewState::NotReviewed);
+    assert_eq!(app.confirmed_for(), None);
+}
+
+#[test]
+fn a_search_never_touches_the_sets_or_the_plan() {
+    let mut app = app_with_plan(true);
+    let revision = app.revision();
+    let additions = app.additions().to_vec();
+    let removals = app.removals().to_vec();
+
+    app.handle(Event::SearchSubmitted {
+        query: "ripgrep".to_string(),
+        filters: Filters::default(),
+        page: 2,
+        per_page: 20,
+    });
+    app.handle(Event::SearchResults {
+        hits: vec![],
+        total: 0,
+        page: 2,
+        pages: 0,
+    });
+
+    assert_eq!(app.revision(), revision, "a search is not a selection");
+    assert_eq!(app.additions(), additions);
+    assert_eq!(app.removals(), removals);
+    assert_eq!(app.plan_state(), &PlanState::Ready, "the plan survives");
+}
+
+#[test]
+fn removing_the_last_package_is_a_reviewable_plan() {
+    let mut app = app_with_managed(&["firefox"]);
+    remove(&mut app, "firefox");
+
+    assert!(app.managed_packages() == ["firefox".to_string()]);
+    assert!(
+        app.desired_packages().is_empty(),
+        "nothing remains after the plan"
+    );
+    assert!(app.has_explicit_changes());
+
+    let response = app.handle(Event::PlanRequested);
+    match response.intents.first() {
+        Some(Intent::BuildPlan {
+            additions,
+            removals,
+            ..
+        }) => {
+            assert!(additions.is_empty());
+            assert_eq!(removals, &["firefox".to_string()]);
+        }
+        other => panic!("expected BuildPlan, got {other:?}"),
+    }
+}
+
+#[test]
+fn explicitly_clearing_everything_differs_from_never_selecting() {
+    let mut app = app_with_managed(&["firefox"]);
+    assert_eq!(
+        app.handle(Event::PlanRequested)
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::EmptySelection),
+        "nothing was requested"
+    );
+
+    remove(&mut app, "firefox");
+    assert!(
+        app.handle(Event::PlanRequested).refusal.is_none(),
+        "removing every managed package is an explicit request"
+    );
+}
+
+#[test]
+fn an_invalid_inventory_refuses_add_remove_and_plan() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(Inventory::Invalid(
+        InventoryProblem::NotImported,
+    ))));
+
+    assert_eq!(
+        app.handle(Event::PackageAdded("firefox".to_string()))
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::InventoryInvalid)
+    );
+    assert_eq!(
+        app.handle(Event::PackageRemoved("firefox".to_string()))
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::InventoryInvalid)
+    );
+    assert_eq!(
+        app.handle(Event::PlanRequested)
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::InventoryInvalid)
+    );
+    assert!(app.additions().is_empty() && app.removals().is_empty());
+}
+
+#[test]
+fn a_pending_inventory_refuses_explicit_operations() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    assert_eq!(app.inventory(), &InventoryState::Pending);
+
+    assert_eq!(
+        app.handle(Event::PackageAdded("firefox".to_string()))
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::InventoryPending)
+    );
+    assert_eq!(
+        app.handle(Event::PlanRequested)
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::InventoryPending)
+    );
+}
+
+#[test]
+fn a_fresh_inventory_failure_replaces_the_snapshot_and_keeps_the_sets() {
+    let mut app = app_with_managed(&["firefox"]);
+    add(&mut app, "ripgrep");
+    let revision = match app.handle(Event::PlanRequested).intents.first() {
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
+        other => panic!("expected BuildPlan, got {other:?}"),
+    };
+    let before = app.revision();
+
+    app.handle(Event::PlanFailed {
+        revision,
+        kind: nhs_app::PlanFailureKind::InventoryChanged,
+        message: "`firefox` is no longer managed".to_string(),
+        inventory: Some(managed(&["firefox"])),
+    });
+
+    assert!(app.revision() > before, "the stale revision is void");
+    assert_eq!(
+        app.additions(),
+        ["ripgrep".to_string()],
+        "the user's explicit set is kept until a re-check"
+    );
+    assert!(app.plan().is_none());
+    assert!(app.validation().is_none());
+    assert_eq!(app.review(), ReviewState::NotReviewed);
+    match app.plan_state() {
+        PlanState::Failed { code, .. } => assert_eq!(*code, "inventory_changed"),
+        other => panic!("expected a failed plan, got {other:?}"),
+    }
+    match app.inventory() {
+        InventoryState::Loaded(Inventory::Valid(block)) => {
+            assert_eq!(block.packages, vec!["firefox"]);
+        }
+        other => panic!("expected the fresh inventory, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_ordinary_plan_failure_only_fails_the_plan() {
+    let mut app = app_with_managed(&["firefox"]);
+    add(&mut app, "ripgrep");
+    let revision = match app.handle(Event::PlanRequested).intents.first() {
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
+        other => panic!("expected BuildPlan, got {other:?}"),
+    };
+    let before = app.revision();
+
+    app.handle(Event::PlanFailed {
+        revision,
+        kind: nhs_app::PlanFailureKind::Other,
+        message: "hand-modified block".to_string(),
+        inventory: None,
+    });
+
+    assert_eq!(app.revision(), before, "nothing about the selection moved");
+    assert_eq!(app.additions(), ["ripgrep".to_string()]);
+    assert!(app.plan().is_none());
+    match app.plan_state() {
+        PlanState::Failed { code, .. } => assert_eq!(*code, "plan_failed"),
+        other => panic!("expected a failed plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_apply_failure_keeps_the_explicit_sets() {
+    let mut app = app_with_plan(true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    app.handle(Event::ApplyConfirmed);
+    let revision = app.revision();
+
+    app.handle(Event::ApplyFinished {
+        revision,
+        result: ApplyResult::Failed {
+            message: "build failed".to_string(),
+        },
+    });
+
+    assert_eq!(
+        app.additions(),
+        ["firefox".to_string()],
+        "no removal is claimed"
+    );
+    assert!(matches!(app.apply(), ApplyState::Failed { .. }));
+}
+
+#[test]
+fn the_desired_set_is_computed_from_the_snapshot_for_display() {
+    let mut app = app_with_managed(&["firefox", "ripgrep"]);
+    remove(&mut app, "firefox");
+    add(&mut app, "zoxide");
+    assert_eq!(
+        app.desired_packages(),
+        ["ripgrep".to_string(), "zoxide".to_string()]
+    );
+}
+
+#[test]
+fn a_recheck_prunes_a_removal_the_sidecar_no_longer_lists() {
+    let mut app = app_with_managed(&["firefox", "ripgrep"]);
+    remove(&mut app, "firefox");
+    let revision = match app.handle(Event::PlanRequested).intents.first() {
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
+        other => panic!("expected BuildPlan, got {other:?}"),
+    };
+    // The attribute vanished externally before the plan was built.
+    app.handle(Event::PlanFailed {
+        revision,
+        kind: nhs_app::PlanFailureKind::InventoryChanged,
+        message: "`firefox` is no longer managed".to_string(),
+        inventory: Some(managed(&["ripgrep"])),
+    });
+    assert_eq!(
+        app.removals(),
+        ["firefox".to_string()],
+        "the explicit removal is kept until a re-check"
+    );
+    let before = app.revision();
+
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["ripgrep"]))));
+
+    assert!(
+        app.removals().is_empty(),
+        "the re-check drops a removal that no longer names a managed attr"
+    );
+    assert!(app.revision() > before, "the stale state is void");
+    assert!(!app.has_explicit_changes(), "there is nothing left to plan");
+    assert!(app.plan().is_none());
+    assert_eq!(app.plan_state(), &PlanState::None);
+}
+
+#[test]
+fn a_recheck_on_an_absent_sidecar_clears_stale_removals() {
+    let mut app = app_with_managed(&["firefox"]);
+    remove(&mut app, "firefox");
+
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+
+    assert!(
+        app.removals().is_empty(),
+        "an absent sidecar has no managed attr to remove"
+    );
+    assert_eq!(app.inventory(), &InventoryState::Loaded(Inventory::Absent));
+    assert!(!app.has_explicit_changes());
+}
+
+#[test]
+fn a_recheck_keeps_an_addition_that_became_managed() {
+    // The plan was built while the sidecar existed (an empty Valid block), so
+    // a re-check that only grows the managed set keeps the same file operation.
+    let mut app = app_with_managed(&[]);
+    add(&mut app, "firefox");
+    app.handle(Event::PlanRequested);
+    app.handle(Event::PlanBuilt {
+        revision: app.revision(),
+        plan: plan(),
+    });
+    let attempt = request_validation(&mut app);
+    finish_validation(&mut app, attempt, true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let revision = app.revision();
+
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+
+    assert_eq!(
+        app.additions(),
+        ["firefox".to_string()],
+        "the union holds one copy, so the addition is harmless"
+    );
+    assert_eq!(
+        app.revision(),
+        revision,
+        "a harmless overlap does not discard a valid plan"
+    );
+    assert_eq!(app.plan_state(), &PlanState::Ready);
+
+    // The overlap must not need two clicks: one Remove drops the redundant
+    // addition and records the actual removal.
+    remove(&mut app, "firefox");
+    assert!(
+        app.additions().is_empty(),
+        "the redundant addition is dropped"
+    );
+    assert_eq!(
+        app.removals(),
+        ["firefox".to_string()],
+        "the managed attr is recorded as removed in the same operation"
+    );
+    assert!(
+        app.desired_packages().is_empty(),
+        "the desired set loses the attr in one click"
+    );
+}
+
+#[test]
+fn a_recheck_that_changes_the_sidecar_shape_clears_a_reviewed_plan() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+    add(&mut app, "firefox");
+    app.handle(Event::PlanRequested);
+    app.handle(Event::PlanBuilt {
+        revision: app.revision(),
+        plan: create_plan(),
+    });
+    let attempt = request_validation(&mut app);
+    finish_validation(&mut app, attempt, true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let revision = app.revision();
+
+    // The sidecar appeared externally: the plan would create a file that now
+    // exists, so it must not survive the re-check even though the desired set
+    // is unchanged.
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+
+    assert_eq!(
+        app.additions(),
+        ["firefox".to_string()],
+        "the explicit addition stays"
+    );
+    assert!(
+        app.revision() > revision,
+        "the stale plan's revision is void"
+    );
+    assert!(app.plan().is_none());
+    assert!(app.validation().is_none());
+    assert_eq!(app.review(), ReviewState::NotReviewed);
+    assert_eq!(app.confirmed_for(), None);
+}
+
+#[test]
+fn a_discovery_failure_voids_a_reviewed_plan_but_keeps_the_explicit_set() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(Inventory::Absent)));
+    add(&mut app, "firefox");
+    app.handle(Event::PlanRequested);
+    app.handle(Event::PlanBuilt {
+        revision: app.revision(),
+        plan: create_plan(),
+    });
+    let attempt = request_validation(&mut app);
+    finish_validation(&mut app, attempt, true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let revision = app.revision();
+
+    app.handle(Event::DiscoveryFailed("permission denied".to_string()));
+
+    assert_eq!(app.inventory(), &InventoryState::Unknown);
+    assert_eq!(
+        app.additions(),
+        ["firefox".to_string()],
+        "the user's explicit edit survives a failed discovery"
+    );
+    assert!(app.revision() > revision, "the unreviewable plan is void");
+    assert!(app.plan().is_none());
+    assert!(app.validation().is_none());
+    assert_eq!(app.review(), ReviewState::NotReviewed);
+    assert_eq!(app.confirmed_for(), None);
+
+    // Re-discovering a sidecar that now exists must not resurrect the plan.
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["firefox"]))));
+    assert!(app.plan().is_none());
+    assert_eq!(app.additions(), ["firefox".to_string()]);
+}
+
+#[test]
+fn a_recheck_that_prunes_a_removal_clears_a_reviewed_plan() {
+    let mut app = app_with_managed(&["firefox", "ripgrep"]);
+    remove(&mut app, "firefox");
+    app.handle(Event::PlanRequested);
+    app.handle(Event::PlanBuilt {
+        revision: app.revision(),
+        plan: plan(),
+    });
+    let attempt = request_validation(&mut app);
+    finish_validation(&mut app, attempt, true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    let revision = app.revision();
+
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::InventoryRead(Some(managed(&["ripgrep"]))));
+
+    assert!(app.removals().is_empty(), "the stale removal is pruned");
+    assert!(app.revision() > revision, "the reviewed plan is void");
+    assert!(app.plan().is_none());
+    assert!(app.validation().is_none());
+    assert_eq!(app.review(), ReviewState::NotReviewed);
+    assert_eq!(app.confirmed_for(), None);
+}
+
+#[test]
+fn notices_report_already_managed_without_changing_desired() {
+    let mut app = app_with_managed(&["firefox"]);
+    search_hits(&mut app, vec![hit_named("firefox", "Firefox")]);
+    let desired = app.desired_packages();
+
+    let notices = app.notices();
+    assert!(notices
+        .iter()
+        .any(|notice| { notice.code == NoticeCode::AlreadyManaged && notice.attr == "firefox" }));
+    assert_eq!(
+        app.desired_packages(),
+        desired,
+        "a notice is not a selection"
+    );
+
+    let response = app.handle(Event::PackageAdded("firefox".to_string()));
+    assert!(response.refusal.is_none());
+    assert!(app
+        .notices()
+        .iter()
+        .any(|notice| notice.code == NoticeCode::AlreadyManaged));
+}
+
+#[test]
+fn notices_report_already_added_without_changing_desired() {
+    let mut app = app_with_managed(&[]);
+    add(&mut app, "firefox");
+    search_hits(&mut app, vec![hit_named("firefox", "Firefox")]);
+    let desired = app.desired_packages();
+
+    let notices = app.notices();
+    assert!(notices
+        .iter()
+        .any(|notice| notice.code == NoticeCode::AlreadyAdded && notice.attr == "firefox"));
+    assert_eq!(app.desired_packages(), desired);
+
+    let response = app.handle(Event::PackageAdded("firefox".to_string()));
+    assert!(response.refusal.is_none());
+    assert!(app
+        .notices()
+        .iter()
+        .any(|notice| notice.code == NoticeCode::AlreadyAdded));
+}
+
+#[test]
+fn a_removed_managed_hit_does_not_say_already_managed() {
+    let mut app = app_with_managed(&["firefox"]);
+    search_hits(&mut app, vec![hit_named("firefox", "Firefox")]);
+    remove(&mut app, "firefox");
+
+    let notices = app.notices();
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.code != NoticeCode::AlreadyManaged),
+        "the managed row is Restore, so the notice must not ask for Remove: {notices:?}"
+    );
+}
+
+#[test]
+fn notices_report_a_defensive_remove_of_an_unmanaged_attr() {
+    let mut app = app_with_managed(&["firefox"]);
+    let desired = app.desired_packages();
+    remove(&mut app, "ripgrep");
+
+    let notices = app.notices();
+    assert!(notices
+        .iter()
+        .any(|notice| notice.code == NoticeCode::NotManaged && notice.attr == "ripgrep"));
+    assert_eq!(app.desired_packages(), desired, "nothing was removed");
+}
+
+#[test]
+fn same_name_notice_uses_display_names_but_keeps_exact_attrs() {
+    let catalog = notice_catalog(
+        r#"
+[[entries]]
+attr = "firefox"
+name = "Firefox"
+description = "browser"
+category = "internet"
+
+[[entries]]
+attr = "firefox-esr"
+name = "Firefox"
+description = "browser"
+category = "internet"
+"#,
+    );
+
+    let notices = conflict_notices(
+        &catalog,
+        &["firefox".to_string()],
+        &[],
+        &[],
+        &[hit_named("firefox-esr", "Firefox")],
+    );
+    let same = notices
+        .iter()
+        .filter(|notice| notice.code == NoticeCode::SameName)
+        .collect::<Vec<_>>();
+    assert_eq!(same.len(), 1, "{notices:?}");
+    assert_eq!(same[0].related_attrs, ["firefox".to_string()]);
+    assert_eq!(same[0].attr, "firefox-esr", "different attrs stay separate");
+}
+
+#[test]
+fn duplicate_display_names_produce_one_notice_per_hit_and_never_merge() {
+    let catalog = notice_catalog(
+        r#"
+[[entries]]
+attr = "firefox"
+name = "Firefox"
+description = "browser"
+category = "internet"
+
+[[entries]]
+attr = "firefox-esr"
+name = "Firefox"
+description = "browser"
+category = "internet"
+"#,
+    );
+
+    let notices = conflict_notices(
+        &catalog,
+        &["firefox".to_string(), "firefox-esr".to_string()],
+        &[],
+        &[],
+        &[hit_named("firefox-bin", "Firefox")],
+    );
+    let same = notices
+        .iter()
+        .filter(|notice| notice.code == NoticeCode::SameName)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        same.len(),
+        1,
+        "one notice for the affected hit: {notices:?}"
+    );
+    assert_eq!(
+        same[0].related_attrs,
+        ["firefox".to_string(), "firefox-esr".to_string()],
+        "the related attrs are reported, not merged into one package"
+    );
+}
+
+#[test]
+fn same_name_ignores_a_managed_attr_the_user_removed() {
+    let catalog = notice_catalog(
+        r#"
+[[entries]]
+attr = "firefox"
+name = "Firefox"
+description = "browser"
+category = "internet"
+"#,
+    );
+    let notices = conflict_notices(
+        &catalog,
+        &["firefox".to_string()],
+        &[],
+        &["firefox".to_string()],
+        &[hit_named("firefox-bin", "Firefox")],
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.code != NoticeCode::SameName),
+        "a removed attr is not presented as a managed name conflict: {notices:?}"
+    );
+}
+
+#[test]
+fn a_managed_attr_outside_the_catalogue_has_no_name_notice() {
+    let catalog = notice_catalog(
+        r#"
+[[entries]]
+attr = "firefox"
+name = "Firefox"
+description = "browser"
+category = "internet"
+"#,
+    );
+    let notices = conflict_notices(
+        &catalog,
+        &["myLocalPackage".to_string()],
+        &[],
+        &[],
+        &[hit_named("firefox", "Firefox")],
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.code != NoticeCode::SameName),
+        "an unknown managed name is not evidence of identity: {notices:?}"
+    );
+}
+
+#[test]
+fn same_name_never_matches_the_same_exact_attr() {
+    let catalog = notice_catalog(
+        r#"
+[[entries]]
+attr = "firefox"
+name = "Firefox"
+description = "browser"
+category = "internet"
+"#,
+    );
+    let notices = conflict_notices(
+        &catalog,
+        &["firefox".to_string()],
+        &[],
+        &[],
+        &[hit_named("firefox", "Firefox")],
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.code != NoticeCode::SameName),
+        "an exact attr is not a different package: {notices:?}"
+    );
+    assert!(notices
+        .iter()
+        .any(|notice| notice.code == NoticeCode::AlreadyManaged));
+}
+
+#[test]
+fn a_plan_failure_clears_a_transient_notice() {
+    let mut app = app_with_managed(&["firefox"]);
+    add(&mut app, "zoxide");
+    app.handle(Event::PackageAdded("firefox".to_string()));
+    assert!(app
+        .notices()
+        .iter()
+        .any(|notice| notice.code == NoticeCode::AlreadyManaged));
+
+    let revision = match app.handle(Event::PlanRequested).intents.first() {
+        Some(Intent::BuildPlan { revision, .. }) => *revision,
+        other => panic!("expected BuildPlan, got {other:?}"),
+    };
+    app.handle(Event::PlanFailed {
+        revision,
+        kind: nhs_app::PlanFailureKind::InventoryChanged,
+        message: "changed".to_string(),
+        inventory: Some(managed(&[])),
+    });
+
+    assert!(app
+        .notices()
+        .iter()
+        .all(|notice| notice.code != NoticeCode::AlreadyManaged));
+}
+
+#[test]
+fn a_late_inventory_read_does_not_clear_a_transient_notice() {
+    let mut app = app_with_managed(&["firefox"]);
+    app.handle(Event::PackageAdded("firefox".to_string()));
+    assert!(app
+        .notices()
+        .iter()
+        .any(|notice| notice.code == NoticeCode::AlreadyManaged));
+
+    app.handle(Event::InventoryRead(Some(managed(&[]))));
+    assert!(
+        app.notices()
+            .iter()
+            .any(|notice| notice.code == NoticeCode::AlreadyManaged),
+        "an ignored late read must not clear the current notice"
+    );
+}
+
+#[test]
+fn a_successful_apply_without_a_fresh_read_marks_the_inventory_unknown() {
+    let mut app = app_with_plan(true);
+    app.handle(Event::DiffReviewed);
+    app.handle(Event::ConfirmationRequested);
+    app.handle(Event::ApplyConfirmed);
+    app.handle(Event::ApplyFinished {
+        revision: app.revision(),
+        result: ApplyResult::Applied {
+            snapshot_id: "snap-1".to_string(),
+            written: vec![PathBuf::from("/home/tester/.config/home-manager/home.nix")],
+            inventory: None,
+        },
+    });
+
+    assert_eq!(
+        app.inventory(),
+        &InventoryState::Unknown,
+        "the pre-apply snapshot must not outlive the write"
+    );
+    assert!(app.additions().is_empty() && app.removals().is_empty());
+    assert_eq!(
+        app.handle(Event::PlanRequested)
+            .refusal
+            .map(|refusal| refusal.code),
+        Some(RefusalCode::InventoryPending),
+        "the window must re-check before deciding ownership again"
+    );
 }

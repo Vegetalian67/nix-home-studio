@@ -208,9 +208,12 @@ pub fn prepare(options: &Options) -> Result<Prepared, Failure> {
         .unwrap_or_else(|| env.state_home().join("nix-home-studio"));
 
     let discovery = detect(&RealFs, &env);
+    // The CLI's `--set` is the complete settings selection, so it replaces the
+    // block. The GUI's package-only plan uses `KeepExisting` instead.
     let selection = nhs_core::flow::Selection {
         packages: options.packages.clone(),
         settings: options.settings.clone(),
+        settings_mode: nhs_core::flow::SettingsMode::Replace,
     };
     nhs_core::flow::prepare(
         &RealFs,

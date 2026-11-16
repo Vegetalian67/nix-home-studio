@@ -14,7 +14,8 @@
 
 use nhs_core::edit::validate;
 use nhs_core::module::{
-    Block, Marker, ModuleError, ModuleSpec, Scope, Setting, SettingValue, Style, Target,
+    inventory, Block, InventoryProblem, Marker, ModuleError, ModuleSpec, Scope, Setting,
+    SettingValue, Style, Target,
 };
 fn package(name: &str) -> String {
     name.to_string()
@@ -873,4 +874,128 @@ fn a_home_only_spec_needs_no_notes() {
     assert!(nhs_core::module::check_target(&spec, Target::Nixos)
         .expect("allowed")
         .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// M7 (hm) WP3.1: read-only inventory of the managed block
+// ---------------------------------------------------------------------------
+
+/// A sidecar in the exact shape the generator writes, with the given packages.
+fn sidecar(packages: &[&str]) -> String {
+    let mut text = String::from(
+        "# Managed by nix-home-studio. Edits inside the markers are overwritten.\n\
+         { pkgs, ... }:\n\
+         {\n\
+         \x20 # nhs:managed:start\n",
+    );
+    if packages.is_empty() {
+        text.push_str("  home.packages = [ ];\n");
+    } else {
+        text.push_str("  home.packages = [\n");
+        for package in packages {
+            text.push_str(&format!("    pkgs.{package}\n"));
+        }
+        text.push_str("  ];\n");
+    }
+    text.push_str(
+        "  # nhs:managed:end\n\
+         \n\
+         \x20 # nhs:settings:start\n\
+         \x20 # nhs:settings:end\n\
+         }\n",
+    );
+    text
+}
+
+#[test]
+fn inventory_lists_packages_sorted_by_attribute() {
+    let block = inventory(&sidecar(&["ripgrep", "firefox"]));
+    let block = block.expect("a generated sidecar is valid");
+    assert_eq!(block.packages, vec!["firefox", "ripgrep"]);
+}
+
+#[test]
+fn inventory_accepts_an_empty_package_list() {
+    let block = inventory(&sidecar(&[])).expect("an empty managed block is valid");
+    assert!(block.packages.is_empty());
+}
+
+#[test]
+fn inventory_refuses_a_duplicate_attribute_instead_of_collapsing_it() {
+    let error = inventory(&sidecar(&["firefox", "firefox"])).expect_err("duplicate must fail");
+    match error {
+        InventoryProblem::DuplicatePackage { attr, line } => {
+            assert_eq!(attr, "firefox");
+            assert_eq!(line, 7, "the second occurrence is on line 7");
+        }
+        other => panic!("expected DuplicatePackage, got {other:?}"),
+    }
+}
+
+#[test]
+fn inventory_refuses_a_missing_marker() {
+    let text = sidecar(&["firefox"]).replace("  # nhs:managed:start\n", "");
+    let error = inventory(&text).expect_err("a missing marker must fail");
+    let InventoryProblem::NotSupported { detail } = error else {
+        panic!("expected NotSupported, got {error:?}");
+    };
+    assert!(
+        detail.contains("`# nhs:managed:start` is missing"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn inventory_refuses_text_that_is_not_nix() {
+    let error = inventory("{ pkgs, ... }:\n{\n").expect_err("unparsable text must fail");
+    let InventoryProblem::NotSupported { detail } = error else {
+        panic!("expected NotSupported, got {error:?}");
+    };
+    assert!(detail.contains("not valid Nix"), "{detail}");
+}
+
+#[test]
+fn inventory_refuses_a_computed_package_element() {
+    let text = sidecar(&["firefox"]).replace("pkgs.firefox", "(pkgs.firefox)");
+    let error = inventory(&text).expect_err("a computed element must fail");
+    let InventoryProblem::NotSupported { detail } = error else {
+        panic!("expected NotSupported, got {error:?}");
+    };
+    assert!(detail.contains("not a plain package reference"), "{detail}");
+}
+
+#[test]
+fn inventory_refuses_a_comment_inside_the_managed_block() {
+    let text =
+        sidecar(&["firefox"]).replace("    pkgs.firefox\n", "    # a note\n    pkgs.firefox\n");
+    let error = inventory(&text).expect_err("an interior comment must fail");
+    let InventoryProblem::NotSupported { detail } = error else {
+        panic!("expected NotSupported, got {error:?}");
+    };
+    assert!(detail.contains("comment inside the markers"), "{detail}");
+}
+
+/// `Valid` means the file can be prepared, not merely that the package list
+/// parses: a settings block the rewrite guard refuses is not a valid inventory.
+#[test]
+fn inventory_refuses_an_unsupported_settings_block() {
+    let text = sidecar(&["firefox"]).replace(
+        "  # nhs:settings:start\n",
+        "  # nhs:settings:start\n  inherit (builtins) currentSystem;\n",
+    );
+    let error = inventory(&text).expect_err("a hand-modified settings block must fail");
+    let InventoryProblem::NotSupported { detail } = error else {
+        panic!("expected NotSupported, got {error:?}");
+    };
+    assert!(detail.contains("settings block"), "{detail}");
+}
+
+#[test]
+fn inventory_refuses_a_managed_block_that_sets_another_option() {
+    let text = sidecar(&["firefox"]).replace("home.packages", "home.otherPackages");
+    let error = inventory(&text).expect_err("a foreign binding must fail");
+    let InventoryProblem::NotSupported { detail } = error else {
+        panic!("expected NotSupported, got {error:?}");
+    };
+    assert!(detail.contains("only set `home.packages`"), "{detail}");
 }

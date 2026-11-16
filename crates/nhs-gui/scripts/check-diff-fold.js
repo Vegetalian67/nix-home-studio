@@ -13,9 +13,11 @@ const total = 2500;
 const lines = Array.from({ length: total }, (_, index) => `+ line ${index + 1}`);
 lines[total - 1] = "+ THE LAST LINE";
 const state = {
-  version: 3,
+  version: sandbox.__stateVersion,
   step: "plan",
-  selected: 1,
+  additions: [],
+  removals: [],
+  desired: [],
   reviewed: false,
   busy: null,
   capabilities: { catalog: true, plan: true, validate: true, apply: true },
@@ -70,6 +72,15 @@ if (rendered.length !== total) {
 }
 if (!rendered.includes("+ THE LAST LINE")) {
   console.error("the last line of the diff is missing after expansion");
+  process.exit(1);
+}
+const planText = panel.textContent;
+if (!planText.includes("backup of the pre-apply bytes")) {
+  console.error("the plan does not explain the backup");
+  process.exit(1);
+}
+if (!planText.includes("not a Home Manager generation")) {
+  console.error("the plan does not distinguish the backup from a generation rollback");
   process.exit(1);
 }
 
