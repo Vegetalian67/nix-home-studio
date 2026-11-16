@@ -180,7 +180,7 @@ Domain A 优先做成熟；B–E 不得提前动工。
 | M6.5 | 基础可靠性 | 真实环境验收、store 工具链修复 | 已完成 |
 | M6.6 | 交互与可访问性 | 键盘、焦点、AT-SPI、HiDPI | 审计 + 修复已完成；剩余验证项见 §3 |
 | M7 (hm) | Home Manager 完整体验 | 日常配置管理 | **实现完成、只读真机收尾通过（2026-11-16）**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；WP7 经真机发现并修复 4 个缺陷；写路径真机未验证，见 `docs/m7-real-host-closeout.md` |
-| M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | 已定义，未开始 |
+| M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | **实现完成、只读验证通过（2026-11-17）**：core AST/lock 解析、adapter 有界只读、Flake 六区块页面、`STATE_VERSION=6`；真机 WebKitGTK 用 fixture HOME 验证，本机无真实 flake 根时 Flake 入口禁用并说明原因。未做求值/网络/store/写路径，见 `docs/m8-flake-foundation.md` |
 | M9 | Nix Doctor | 代码诊断与质量检查 | 已定义，未开始 |
 | M10 | Machine Profile | 机器环境档案（数据模型优先） | 已定义，未开始 |
 | M11 | Migration | 跨设备、跨发行版迁移分析与计划 | 已定义，未开始 |

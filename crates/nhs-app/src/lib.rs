@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use nhs_core::catalog::{Catalog, Filters};
 use nhs_core::discovery::{Discovery, Layout};
 use nhs_core::edit::Plan;
+use nhs_core::flake::FlakeSnapshot;
 use nhs_core::validation::ValidationReport;
 use nhs_core::{Inventory, Setting};
 
@@ -45,6 +46,7 @@ pub enum Step {
     Confirm,
     BuildLog,
     History,
+    Flake,
 }
 
 /// Why an action was refused.
@@ -154,6 +156,8 @@ pub enum Intent {
     Apply { revision: u64 },
     /// Read generations and past snapshots (read-only).
     LoadHistory,
+    /// Read the two root flake files and parse them statically.
+    LoadFlake { attempt: u64 },
 }
 
 /// What came back from the state machine.
@@ -502,6 +506,8 @@ pub struct App {
     /// revision for the log.
     applied_current: bool,
     history: Option<HistoryView>,
+    flake: Option<FlakeSnapshot>,
+    flake_attempt: u64,
 }
 
 impl Default for App {
@@ -536,6 +542,8 @@ impl App {
             apply: ApplyState::Idle,
             applied_current: false,
             history: None,
+            flake: None,
+            flake_attempt: 0,
         }
     }
 
@@ -696,6 +704,21 @@ impl App {
     #[must_use]
     pub fn history(&self) -> Option<&HistoryView> {
         self.history.as_ref()
+    }
+
+    #[must_use]
+    pub fn flake(&self) -> Option<&FlakeSnapshot> {
+        self.flake.as_ref()
+    }
+
+    #[must_use]
+    pub fn flake_available(&self) -> bool {
+        self.discovery.as_ref().is_some_and(|found| {
+            matches!(
+                found.layout,
+                Layout::FlakeHome { .. } | Layout::FlakeNixos { .. }
+            )
+        })
     }
 
     /// Activation is not part of this version. There is no intent for it either.
@@ -1211,6 +1234,21 @@ impl App {
                 self.step = Step::History;
                 Response::intent(Intent::LoadHistory)
             }
+            Event::FlakeRequested => {
+                self.flake_attempt = self.flake_attempt.saturating_add(1);
+                self.step = Step::Flake;
+                Response::intent(Intent::LoadFlake {
+                    attempt: self.flake_attempt,
+                })
+            }
+            Event::FlakeLoaded { attempt, snapshot } => {
+                if attempt != self.flake_attempt {
+                    return Response::none();
+                }
+                self.flake = snapshot.map(|snapshot| *snapshot);
+                self.step = Step::Flake;
+                Response::none()
+            }
             Event::HistoryLoaded {
                 generations,
                 snapshots,
@@ -1405,6 +1443,11 @@ pub enum Event {
     },
     Progress(String),
     HistoryRequested,
+    FlakeRequested,
+    FlakeLoaded {
+        attempt: u64,
+        snapshot: Option<Box<FlakeSnapshot>>,
+    },
     HistoryLoaded {
         generations: Vec<GenerationSummary>,
         snapshots: Vec<SnapshotSummary>,

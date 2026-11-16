@@ -1,6 +1,6 @@
 # M8 — Flake Foundation design and boundary review
 
-Status: **approved for implementation 2026-11-17; M8 production code has not started**
+Status: **implemented and read-only verified 2026-11-17; see `docs/m8-flake-foundation.md`**
 Date: 2026-11-17
 Inputs: `docs/product-roadmap.md` §11, `docs/architecture.md`, current
 `discovery.rs`, `proc.rs`, bridge/app/GUI flow, and the M7 closeout evidence.

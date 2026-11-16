@@ -27,6 +27,7 @@ node crates/nhs-gui/scripts/check-a11y.js
 node crates/nhs-gui/scripts/check-discovery.js
 node crates/nhs-gui/scripts/check-inventory.js
 node crates/nhs-gui/scripts/check-packages.js
+node crates/nhs-gui/scripts/check-flake.js
 node crates/nhs-gui/scripts/check-catalog.js
 node crates/nhs-gui/scripts/check-packaging.js
 

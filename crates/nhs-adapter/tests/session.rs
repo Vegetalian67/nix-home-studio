@@ -795,3 +795,120 @@ fn a_plan_uses_the_fresh_inventory_not_a_stale_snapshot() {
         other => panic!("expected PlanBuilt, got {other:?}"),
     }
 }
+
+#[test]
+fn flake_reads_only_the_two_root_files_and_keeps_static_facts() {
+    let fixture = Fixture::classic();
+    let config = fixture.config();
+    fs::remove_file(config.join("home.nix")).expect("remove classic home");
+    fs::write(
+        config.join("flake.nix"),
+        r#"{ inputs = { nixpkgs.url = "github:NixOS/nixpkgs"; home-manager.url = "github:nix-community/home-manager"; }; outputs = { self, nixpkgs, home-manager, ... }: { homeConfigurations.tester = home-manager.lib.homeManagerConfiguration { modules = [ ./home.nix ]; }; }; }"#,
+    )
+    .expect("flake");
+    fs::write(
+        config.join("flake.lock"),
+        r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"nixpkgs":"nixpkgs"}},"nixpkgs":{"locked":{"type":"github","rev":"abc"}}}}"#,
+    )
+    .expect("lock");
+    let mut env = nhs_core::EnvView::from_process();
+    env.home = fixture.home.clone();
+    env.user = Some("tester".to_string());
+    env.xdg_config_home = None;
+    env.xdg_state_home = None;
+    env.store_root = fixture.dir.path().join("store");
+    let session = Session::with_env(env, fixture.state.clone());
+    match session.flake(7) {
+        Event::FlakeLoaded {
+            attempt,
+            snapshot: Some(snapshot),
+        } => {
+            assert_eq!(attempt, 7);
+            assert!(matches!(
+                snapshot.flake_nix.state,
+                nhs_core::flake::FileState::Found
+            ));
+            assert!(matches!(
+                snapshot.flake_lock.state,
+                nhs_core::flake::FileState::Found
+            ));
+            assert_eq!(
+                snapshot
+                    .home_manager
+                    .as_ref()
+                    .and_then(|hm| hm.attr.as_deref()),
+                Some("tester")
+            );
+            assert_eq!(snapshot.inputs.len(), 2);
+        }
+        other => panic!("expected a static FlakeLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn flake_reads_are_bounded() {
+    let fixture = Fixture::classic();
+    let config = fixture.config();
+    fs::remove_file(config.join("home.nix")).expect("remove classic home");
+    let mut large = String::from(
+        r#"{ inputs = { home-manager.url = "github:nix-community/home-manager"; }; outputs = { self, home-manager, ... }: { homeConfigurations.tester = home-manager.lib.homeManagerConfiguration { }; }; }"#,
+    );
+    large.push_str(&"#".repeat(2 * 1024 * 1024));
+    fs::write(config.join("flake.nix"), large).expect("large flake");
+    let mut env = nhs_core::EnvView::from_process();
+    env.home = fixture.home.clone();
+    env.user = Some("tester".to_string());
+    env.xdg_config_home = None;
+    env.xdg_state_home = None;
+    env.store_root = fixture.dir.path().join("store");
+    let session = Session::with_env(env, fixture.state.clone());
+    match session.flake(1) {
+        Event::FlakeLoaded {
+            snapshot: Some(snapshot),
+            ..
+        } => {
+            assert!(matches!(
+                snapshot.flake_nix.state,
+                nhs_core::flake::FileState::TooLarge { .. }
+            ));
+        }
+        other => panic!("expected a bounded FlakeLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn flake_symlink_outside_the_root_is_refused() {
+    let fixture = Fixture::classic();
+    let config = fixture.config();
+    fs::remove_file(config.join("home.nix")).expect("remove classic home");
+    let outside = fixture.dir.path().join("outside-flake.nix");
+    fs::write(
+        &outside,
+        r#"{ inputs = { home-manager.url = "github:nix-community/home-manager"; }; outputs = { self, home-manager, ... }: { homeConfigurations.tester = home-manager.lib.homeManagerConfiguration { }; }; }"#,
+    )
+    .expect("outside flake");
+    std::os::unix::fs::symlink(&outside, config.join("flake.nix")).expect("symlink");
+    let mut env = nhs_core::EnvView::from_process();
+    env.home = fixture.home.clone();
+    env.user = Some("tester".to_string());
+    env.xdg_config_home = None;
+    env.xdg_state_home = None;
+    env.store_root = fixture.dir.path().join("store");
+    let session = Session::with_env(env, fixture.state.clone());
+    match session.flake(1) {
+        Event::FlakeLoaded {
+            snapshot: Some(snapshot),
+            ..
+        } => {
+            assert!(
+                matches!(
+                    snapshot.flake_nix.state,
+                    nhs_core::flake::FileState::Unsupported { .. }
+                ),
+                "a symlink outside the root must be refused: {:?}",
+                snapshot.flake_nix.state
+            );
+        }
+        other => panic!("expected a refused FlakeLoaded, got {other:?}"),
+    }
+}

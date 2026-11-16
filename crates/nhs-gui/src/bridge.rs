@@ -9,13 +9,14 @@ use nhs_app::{
     App, ApplyState, Event, GenerationCrossCheck, InventoryState, LogStream, Notice, PlanState,
     ReviewState, Step,
 };
+use nhs_core::flake::FlakeSnapshot;
 use nhs_core::module::Inventory;
 use serde::Serialize;
 use serde_json::Value;
 
 /// Bumped whenever the shape below changes incompatibly. The front end refuses to
 /// render a version it does not know instead of showing half a state.
-pub const STATE_VERSION: u32 = 5;
+pub const STATE_VERSION: u32 = 6;
 
 pub const APP_NAME: &str = "Nix Home Studio";
 pub const APP_IDENTIFIER: &str = "dev.local.nhs.studio";
@@ -56,6 +57,8 @@ pub struct UiState {
     pub apply: ApplyView,
     pub log: LogView,
     pub history: Option<HistoryView>,
+    /// Static M8 flake facts; `None` when this layout has no flake root.
+    pub flake: Option<FlakeSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -289,6 +292,7 @@ pub struct Capabilities {
     pub plan: bool,
     pub validate: bool,
     pub apply: bool,
+    pub flake: bool,
 }
 
 /// A failure the UI can show as-is. Never a bare string: the code is stable, the
@@ -424,6 +428,7 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
         "apply" => Ok(Event::ApplyConfirmed),
         "cancel" => Ok(Event::ConfirmationCancelled),
         "history" => Ok(Event::HistoryRequested),
+        "flake" => Ok(Event::FlakeRequested),
         "step" => {
             let step = match value.get("step").and_then(Value::as_str) {
                 Some("discover") => Step::Discover,
@@ -433,6 +438,7 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
                 Some("confirm") => Step::Confirm,
                 Some("log") => Step::BuildLog,
                 Some("history") => Step::History,
+                Some("flake") => Step::Flake,
                 other => {
                     return Err(BridgeError::bad_event(format!("Unknown step {other:?}.")));
                 }
@@ -475,6 +481,7 @@ pub fn state_of(app: &App) -> UiState {
             plan: true,
             validate: true,
             apply: true,
+            flake: app.flake_available(),
         },
         additions: app.additions().to_vec(),
         removals: app.removals().to_vec(),
@@ -492,6 +499,7 @@ pub fn state_of(app: &App) -> UiState {
         apply: apply_view(app),
         log: log_view(app),
         history: history_view(app),
+        flake: app.flake().cloned(),
     }
 }
 
@@ -770,5 +778,6 @@ pub fn step_name(step: Step) -> &'static str {
         Step::Confirm => "confirm",
         Step::BuildLog => "log",
         Step::History => "history",
+        Step::Flake => "flake",
     }
 }

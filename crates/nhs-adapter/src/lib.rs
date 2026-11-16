@@ -21,6 +21,7 @@ use nhs_app::{
 use nhs_core::catalog::{self, Catalog, Filters, HostPlatform};
 use nhs_core::discovery::{detect, GenerationState};
 use nhs_core::edit::{snapshot::SnapshotStore, EditEngine};
+use nhs_core::flake::{self, FileInput, FileState};
 use nhs_core::flow::{self, Prepared, Selection};
 use nhs_core::proc::{CancelToken, CommandSpec, Program, RealRunner, Runner, Stream};
 use nhs_core::validation;
@@ -317,6 +318,103 @@ impl Session {
         Event::ApplyFinished { revision, result }
     }
 
+    /// Read the two root flake files and return a static snapshot. No process,
+    /// network, store evaluation or user-file write.
+    #[must_use]
+    pub fn flake(&self, attempt: u64) -> Event {
+        let discovery = detect(&RealFs, &self.env);
+        let root = match &discovery.layout {
+            nhs_core::Layout::FlakeHome { root, .. }
+            | nhs_core::Layout::FlakeNixos { root, .. } => root.clone(),
+            _ => {
+                return Event::FlakeLoaded {
+                    attempt,
+                    snapshot: None,
+                }
+            }
+        };
+        let flake = Self::read_flake_file(&RealFs, &root, "flake.nix");
+        let lock = Self::read_flake_file(&RealFs, &root, "flake.lock");
+        let snapshot = flake::parse_snapshot(
+            &root,
+            flake,
+            &lock,
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+        );
+        Event::FlakeLoaded {
+            attempt,
+            snapshot: Some(Box::new(snapshot)),
+        }
+    }
+
+    fn read_flake_file(fs: &dyn FsView, root: &Path, name: &str) -> FileInput {
+        let path = root.join(name);
+        if !fs.exists(&path) && !fs.is_symlink(&path) {
+            return FileInput::state(path, FileState::Missing);
+        }
+        if fs.is_symlink(&path) {
+            let target = match fs.canonicalize(&path) {
+                Ok(target) => target,
+                Err(error) => {
+                    return FileInput::state(
+                        path,
+                        FileState::Unreadable {
+                            code: "symlink".to_string(),
+                            detail: error.to_string(),
+                        },
+                    )
+                }
+            };
+            let root_canonical = fs.canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            if !target.starts_with(&root_canonical) {
+                return FileInput::state(
+                    path,
+                    FileState::Unsupported {
+                        code: "outside_root".to_string(),
+                        detail: "symlink target is outside the flake root".to_string(),
+                    },
+                );
+            }
+        }
+        match fs.metadata(&path) {
+            Ok(meta) if meta.len > flake::MAX_FLAKE_FILE_BYTES => FileInput::state(
+                path,
+                FileState::TooLarge {
+                    limit: flake::MAX_FLAKE_FILE_BYTES,
+                },
+            ),
+            Ok(_) => match fs.read_to_string(&path) {
+                Ok(text)
+                    if u64::try_from(text.len()).unwrap_or(u64::MAX)
+                        > flake::MAX_FLAKE_FILE_BYTES =>
+                {
+                    FileInput::state(
+                        path,
+                        FileState::TooLarge {
+                            limit: flake::MAX_FLAKE_FILE_BYTES,
+                        },
+                    )
+                }
+                Ok(text) => FileInput::found(path, text),
+                Err(error) => FileInput::state(
+                    path,
+                    FileState::Unreadable {
+                        code: "read".to_string(),
+                        detail: error.to_string(),
+                    },
+                ),
+            },
+            Err(error) => FileInput::state(
+                path,
+                FileState::Unreadable {
+                    code: "metadata".to_string(),
+                    detail: error.to_string(),
+                },
+            ),
+        }
+    }
+
     /// Generations and past snapshots, read-only.
     ///
     /// The cross-check is the one approved process call: a single
@@ -497,5 +595,61 @@ fn hit(hit: &catalog::Hit<'_>) -> PackageHit {
         category: Some(hit.entry.category.clone()),
         license: hit.entry.license.clone(),
         platforms: hit.entry.platforms.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nhs_core::fs::FileMeta;
+    use std::io;
+
+    struct UnderreportingFs {
+        bytes: Vec<u8>,
+    }
+    impl FsView for UnderreportingFs {
+        fn exists(&self, _p: &Path) -> bool {
+            true
+        }
+        fn is_dir(&self, _p: &Path) -> bool {
+            false
+        }
+        fn is_symlink(&self, _p: &Path) -> bool {
+            false
+        }
+        fn read_to_string(&self, _p: &Path) -> io::Result<String> {
+            Ok(String::from_utf8_lossy(&self.bytes).into_owned())
+        }
+        fn read_bytes(&self, _p: &Path) -> io::Result<Vec<u8>> {
+            Ok(self.bytes.clone())
+        }
+        fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "no link"))
+        }
+        fn read_dir(&self, _p: &Path) -> io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            Ok(p.to_path_buf())
+        }
+        fn metadata(&self, _p: &Path) -> io::Result<FileMeta> {
+            Ok(FileMeta {
+                len: 1,
+                mode: 0o644,
+                is_file: true,
+                is_dir: false,
+            })
+        }
+    }
+
+    #[test]
+    fn post_read_size_check_catches_metadata_underreporting() {
+        let size = usize::try_from(flake::MAX_FLAKE_FILE_BYTES).unwrap_or(2 * 1024 * 1024);
+        let fs = UnderreportingFs {
+            bytes: vec![b'a'; size + 1],
+        };
+        let input = Session::read_flake_file(&fs, Path::new("/root"), "flake.nix");
+        assert!(matches!(input.state, FileState::TooLarge { .. }));
+        assert!(input.text.is_none(), "the body must not reach core");
     }
 }

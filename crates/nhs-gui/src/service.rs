@@ -165,6 +165,9 @@ impl Service {
                         .handle(self.inner.session.plan(revision, &additions, &removals));
                 }
                 Intent::LoadHistory => response = core.app.handle(self.inner.session.history()),
+                Intent::LoadFlake { attempt } => {
+                    response = core.app.handle(self.inner.session.flake(attempt));
+                }
                 Intent::Validate { revision, attempt } => {
                     // Reset before the slot becomes visible: a cancel that arrives
                     // right after the job is registered must not be cleared by it.

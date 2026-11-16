@@ -39,6 +39,7 @@ pub mod discovery;
 pub mod donated;
 pub mod edit;
 pub mod env;
+pub mod flake;
 pub mod flow;
 pub mod fs;
 pub mod fullcatalog;

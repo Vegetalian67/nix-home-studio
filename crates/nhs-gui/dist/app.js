@@ -8,12 +8,12 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const STATE_VERSION = 5;
+const STATE_VERSION = 6;
 
 // What this build of the window can draw. The backend advertises every capability
 // it implements (catalog, plan, validate, apply); a screen is only reachable once
 // its rendering exists, so the two facts are kept apart on purpose.
-const RENDERED = new Set(["discover", "catalog", "plan", "validation", "confirm", "log", "history"]);
+const RENDERED = new Set(["discover", "catalog", "plan", "validation", "confirm", "log", "history", "flake"]);
 
 const STEPS = [
   { id: "discover", key: "nav_discover", capability: null },
@@ -23,6 +23,7 @@ const STEPS = [
   { id: "confirm", key: "nav_confirm", capability: "apply" },
   { id: "log", key: "nav_log", capability: "apply" },
   { id: "history", key: "nav_history", capability: "catalog" },
+  { id: "flake", key: "nav_flake", capability: "flake" },
 ];
 
 let last = null;
@@ -209,13 +210,18 @@ function nav(state) {
       }),
       `nav:${step.id}`,
     );
-    if (!implemented) button.title = t("nav_locked");
+    // A missing flake capability means this layout has no flake root, not that
+    // the screen is unimplemented. Say the true reason.
+    if (!implemented) {
+      button.title = step.id === "flake" ? t("flake_unavailable") : t("nav_locked");
+    }
     else if (!rendered) button.title = t("nav_not_rendered");
     if (state.step === step.id) button.setAttribute("aria-current", "step");
     button.addEventListener("click", () => {
       // History is a report, not just a screen: entering it must load the two
       // lists, otherwise a restart shows "Loading…" forever.
       if (step.id === "history") dispatch({ kind: "history" });
+      else if (step.id === "flake") dispatch({ kind: "flake" });
       else dispatch({ kind: "step", step: step.id });
     });
     nav.append(button);
@@ -241,6 +247,7 @@ function render(state) {
     removals: state.removals || [],
     desired: state.desired || [],
     notices: state.notices || [],
+    flake: state.flake || null,
   };
 
   const previous = captureFocus();
@@ -433,6 +440,9 @@ function renderContent(state, panel) {
       return;
     case "history":
       renderHistory(state, panel);
+      return;
+    case "flake":
+      renderFlake(state, panel);
       return;
     default:
       renderDiscover(state, panel);
@@ -983,6 +993,175 @@ function renderLog(state, panel) {
     );
   }
   renderLogLines(state, panel);
+}
+
+function factStateLabel(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    return Object.keys(value)[0] || "unknown";
+  }
+  return "unknown";
+}
+
+function fileStateLabel(value) {
+  const label = factStateLabel(value);
+  if (value && typeof value === "object" && value.malformed && value.malformed.line) {
+    return `${label}:${value.malformed.line}`;
+  }
+  return label;
+}
+
+function flakeUnknowns(flake) {
+  const all = [
+    ...(flake.unknowns || []),
+    ...(flake.home_manager?.unknowns || []),
+    ...(flake.nixos?.unknowns || []),
+    ...(flake.inputs || []).flatMap((input) => input.unknowns || []),
+  ];
+  const seen = new Set();
+  return all.filter((unknown) => {
+    const key = `${unknown.code}|${unknown.scope}|${unknown.detail}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function renderFlake(state, panel) {
+  panel.append(el("h2", { textContent: t("flake_heading") }));
+  if (!state.capabilities || !state.capabilities.flake) {
+    panel.append(el("p", { className: "muted", textContent: t("flake_unavailable") }));
+    return;
+  }
+  panel.append(el("p", { className: "muted", textContent: t("flake_static_badge") }));
+  const flake = state.flake;
+  if (!flake) {
+    panel.append(el("p", { className: "muted", textContent: t("flake_unavailable") }));
+    return;
+  }
+  panel.append(
+    el("p", {
+      className: "path",
+      textContent: t("flake_root", { root: flake.root }),
+    }),
+  );
+  panel.append(el("h3", { textContent: t("flake_overview") }));
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: t("flake_files", {
+        nix: fileStateLabel(flake.flake_nix?.state),
+        lock: fileStateLabel(flake.flake_lock?.state),
+      }),
+    }),
+  );
+  panel.append(el("h3", { textContent: t("flake_inputs") }));
+  if (!flake.inputs || flake.inputs.length === 0) {
+    panel.append(el("p", { className: "muted", textContent: t("flake_none") }));
+  } else {
+    const list = el("ul", { className: "notices", "aria-label": t("flake_inputs") });
+    for (const input of flake.inputs) {
+      list.append(
+        el("li", {
+          textContent: t("flake_input_line", {
+            name: input.name,
+            state: factStateLabel(input.state),
+            revision:
+              (input.locked && input.locked.revision) || t("flake_unknown_value"),
+            follows: (input.follows || []).map((edge) => edge.target).join(", ") || "—",
+            original: input.original?.raw || t("flake_unknown_value"),
+            kind: input.kind || t("flake_unknown_value"),
+          }),
+        }),
+      );
+    }
+    panel.append(list);
+  }
+  panel.append(el("h3", { textContent: t("flake_outputs") }));
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: t("flake_outputs_line", {
+        names: (flake.outputs?.attribute_names || [])
+          .map((output) => output.name)
+          .join(", ") || t("flake_none"),
+        state: factStateLabel(flake.outputs?.state),
+      }),
+    }),
+  );
+  panel.append(el("h3", { textContent: t("flake_home_manager") }));
+  if (flake.home_manager) {
+    const hm = flake.home_manager;
+    panel.append(
+      el("p", {
+        className: "muted",
+        textContent: t("flake_hm_line", {
+          attr: hm.attr || "—",
+          main: hm.main_file || "—",
+          home: hm.references_home_nix === true ? t("flake_yes") : hm.references_home_nix === false ? t("flake_no") : t("flake_unknown_value"),
+          modules: (hm.modules || []).join(", ") || t("flake_none"),
+        }),
+      }),
+    );
+  } else {
+    panel.append(el("p", { className: "muted", textContent: t("flake_none") }));
+  }
+  panel.append(el("h3", { textContent: t("flake_nixos") }));
+  if (flake.nixos) {
+    const nixos = flake.nixos;
+    panel.append(
+      el("p", {
+        className: "muted",
+        textContent: t("flake_nixos_line", {
+          host: nixos.host || "—",
+          main: nixos.main_file || "—",
+          relation: nixos.home_manager_module === true ? t("flake_yes") : nixos.home_manager_module === false ? t("flake_no") : t("flake_unknown_value"),
+        }),
+      }),
+    );
+  } else {
+    panel.append(el("p", { className: "muted", textContent: t("flake_none") }));
+  }
+  panel.append(el("h3", { textContent: t("flake_compatibility") }));
+  const compatibility = flake.compatibility || {};
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: t("flake_compat_line", {
+        arch: compatibility.host_arch || "—",
+        os: compatibility.host_os || "—",
+        systems: (compatibility.declared_systems || []).join(", ") || t("flake_none"),
+        nixpkgs: compatibility.nixpkgs_revision || t("flake_unknown_value"),
+        home_manager: compatibility.home_manager_revision || t("flake_unknown_value"),
+      }),
+    }),
+  );
+  if (flake.flake_lock && flake.flake_lock.nodes && flake.flake_lock.nodes.length > 0) {
+    panel.append(
+      el("p", {
+        className: "muted",
+        textContent: t("flake_lock_order", {
+          nodes: flake.flake_lock.nodes.map((node) => node.id).join(", "),
+        }),
+      }),
+    );
+  }
+  const unknowns = flakeUnknowns(flake);
+  if (unknowns.length > 0) {
+    panel.append(el("h3", { textContent: t("flake_unknowns") }));
+    const list = el("ul", { className: "notices", "aria-label": t("flake_unknowns") });
+    for (const unknown of unknowns) {
+      list.append(
+        el("li", {
+          textContent: t("flake_unknown_line", {
+            code: unknown.code || "unknown",
+            detail: unknown.detail || "",
+          }),
+        }),
+      );
+    }
+    panel.append(list);
+  }
 }
 
 function renderHistory(state, panel) {

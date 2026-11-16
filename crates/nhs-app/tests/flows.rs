@@ -2197,3 +2197,41 @@ fn a_successful_apply_without_a_fresh_read_marks_the_inventory_unknown() {
         "the window must re-check before deciding ownership again"
     );
 }
+
+#[test]
+fn flake_requests_are_attempted_and_stale_results_are_ignored() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(flake_home()));
+    let response = app.handle(Event::FlakeRequested);
+    assert_eq!(
+        response.intents,
+        vec![Intent::LoadFlake { attempt: 1 }],
+        "the Flake page asks the adapter for one static read"
+    );
+    assert_eq!(app.step(), Step::Flake);
+
+    let snapshot = nhs_core::flake::parse_snapshot(
+        std::path::Path::new("/home/tester/dotfiles"),
+        nhs_core::flake::FileInput::found(
+            "/home/tester/dotfiles/flake.nix".into(),
+            "{ outputs = { self, ... }: { homeConfigurations.tester = { }; }; }".to_string(),
+        ),
+        &nhs_core::flake::FileInput::state(
+            "/home/tester/dotfiles/flake.lock".into(),
+            nhs_core::flake::FileState::Missing,
+        ),
+        "x86_64",
+        "linux",
+    );
+    app.handle(Event::FlakeLoaded {
+        attempt: 2,
+        snapshot: Some(Box::new(snapshot.clone())),
+    });
+    assert!(app.flake().is_none(), "a stale attempt must be ignored");
+    app.handle(Event::FlakeLoaded {
+        attempt: 1,
+        snapshot: Some(Box::new(snapshot)),
+    });
+    assert!(app.flake().is_some());
+    assert!(app.flake_available());
+}

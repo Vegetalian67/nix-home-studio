@@ -88,6 +88,8 @@ fn state_has_a_version_and_no_capabilities_yet() -> Result<(), Box<dyn Error>> {
         );
     }
     assert_eq!(field(&["switch", "available"]), json!(false));
+    assert_eq!(field(&["capabilities", "flake"]), json!(false));
+    assert_eq!(field(&["flake"]), Value::Null);
     assert_eq!(field(&["notices"]), json!([]));
     assert_eq!(field(&["busy"]), Value::Null);
     assert_eq!(field(&["apply", "state"]), json!("idle"));
@@ -109,6 +111,10 @@ fn known_events_parse_and_unknown_ones_do_not() -> Result<(), Box<dyn Error>> {
     assert!(matches!(
         event_from_json(&json!({ "kind": "step", "step": "discover" })),
         Ok(Event::StepRequested(Step::Discover))
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "step", "step": "flake" })),
+        Ok(Event::StepRequested(Step::Flake))
     ));
     assert!(event_from_json(&json!({ "kind": "nope" })).is_err());
     assert!(event_from_json(&json!({})).is_err());
