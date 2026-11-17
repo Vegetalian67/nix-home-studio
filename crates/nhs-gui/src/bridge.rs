@@ -6,18 +6,22 @@
 //! `nhs-app`, which is why the UI cannot bypass the review/validation gate.
 
 use nhs_app::{
-    App, ApplyState, Event, GenerationCrossCheck, InventoryState, LogStream, Notice, PlanState,
-    ReviewState, Step,
+    App, ApplyState, DoctorFixState, Event, GenerationCrossCheck, InventoryState, LogStream,
+    Notice, PlanState, ReviewState, Step,
 };
 use nhs_core::doctor::DoctorReport;
+use nhs_core::edit::Plan;
 use nhs_core::flake::FlakeSnapshot;
 use nhs_core::module::Inventory;
+use nhs_core::validation::ValidationReport;
+use nhs_core::Sha256;
 use serde::Serialize;
 use serde_json::Value;
+use std::path::PathBuf;
 
 /// Bumped whenever the shape below changes incompatibly. The front end refuses to
 /// render a version it does not know instead of showing half a state.
-pub const STATE_VERSION: u32 = 7;
+pub const STATE_VERSION: u32 = 8;
 
 pub const APP_NAME: &str = "Nix Home Studio";
 pub const APP_IDENTIFIER: &str = "dev.local.nhs.studio";
@@ -62,6 +66,7 @@ pub struct UiState {
     pub flake: Option<FlakeSnapshot>,
     /// Read-only M9 Doctor state and report.
     pub doctor: Option<DoctorView>,
+    pub doctor_fix: Option<DoctorFixView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,8 +75,20 @@ pub struct DoctorView {
     pub state: &'static str,
     pub attempt: u64,
     pub has_root: bool,
+    pub format_available: bool,
     pub error: Option<String>,
     pub report: Option<DoctorReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorFixView {
+    pub state: &'static str,
+    pub attempt: u64,
+    pub file: Option<String>,
+    pub reviewed: bool,
+    pub error: Option<String>,
+    pub plan: Option<PlanView>,
+    pub validation: Option<ValidationView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -236,7 +253,14 @@ pub struct CancelAck {
 
 /// The kinds of background job. Kept as a list so the i18n check can derive the
 /// `action_*` keys the UI needs for `busy` errors.
-pub const JOB_KINDS: [&str; 3] = ["validation", "apply", "doctor"];
+pub const JOB_KINDS: [&str; 6] = [
+    "validation",
+    "apply",
+    "doctor",
+    "doctor_fix_build",
+    "doctor_fix_validate",
+    "doctor_fix_apply",
+];
 
 #[derive(Debug, Serialize)]
 pub struct AppInfo {
@@ -444,6 +468,24 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
         "history" => Ok(Event::HistoryRequested),
         "flake" => Ok(Event::FlakeRequested),
         "doctor" => Ok(Event::DoctorRequested),
+        "doctor_format" => {
+            let path = value
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BridgeError::bad_event("`doctor_format` without `path`."))?;
+            let hash = value
+                .get("hash")
+                .and_then(Value::as_str)
+                .and_then(Sha256::parse_hex)
+                .ok_or_else(|| BridgeError::bad_event("`doctor_format` without a valid hash."))?;
+            Ok(Event::DoctorFixRequested {
+                path: PathBuf::from(path),
+                expected_sha256: hash,
+            })
+        }
+        "doctor_fix_reviewed" => Ok(Event::DoctorFixReviewed),
+        "doctor_fix_validate" => Ok(Event::DoctorFixValidationRequested),
+        "doctor_fix_apply" => Ok(Event::DoctorFixApplyRequested),
         "step" => {
             let step = match value.get("step").and_then(Value::as_str) {
                 Some("discover") => Step::Discover,
@@ -521,9 +563,31 @@ pub fn state_of(app: &App) -> UiState {
             state: app.doctor_status().state_code(),
             attempt: app.doctor_attempt(),
             has_root: app.doctor_available(),
+            format_available: app.doctor_format_available(),
             error: app.doctor_error().map(str::to_string),
             report: app.doctor().cloned(),
         }),
+        doctor_fix: if app.doctor_fix().state == DoctorFixState::None {
+            None
+        } else {
+            Some(DoctorFixView {
+                state: app.doctor_fix().state.state_code(),
+                attempt: app.doctor_fix().attempt,
+                file: app
+                    .doctor_fix()
+                    .file
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                reviewed: app.doctor_fix().reviewed,
+                error: app.doctor_fix().error.clone(),
+                plan: app.doctor_fix().plan.as_ref().map(plan_view_for),
+                validation: app
+                    .doctor_fix()
+                    .validation
+                    .as_ref()
+                    .map(validation_view_for),
+            })
+        },
     }
 }
 
@@ -653,31 +717,56 @@ fn plan_view(app: &App) -> Option<PlanView> {
 }
 
 fn validation_view(app: &App) -> Option<ValidationView> {
-    app.validation().map(|validation| {
-        let report = &validation.report;
-        ValidationView {
-            success: report.success,
-            command: report.command.clone(),
-            millis: report.elapsed.as_millis(),
-            kind: report.diagnosis.as_ref().map(|diagnosis| DiagnosisView {
-                code: diagnosis.kind.label(),
-                label: diagnosis.kind.label(),
-            }),
-            summary: report
-                .diagnosis
-                .as_ref()
-                .map(|diagnosis| diagnosis.summary.clone()),
-            hint: report.diagnosis.as_ref().map(|diagnosis| diagnosis.hint),
-            location: report
-                .diagnosis
-                .as_ref()
-                .and_then(|diagnosis| diagnosis.location.clone()),
-            scratch: report
-                .kept_scratch
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-        }
-    })
+    app.validation()
+        .map(|validation| validation_view_for(&validation.report))
+}
+
+fn validation_view_for(report: &ValidationReport) -> ValidationView {
+    ValidationView {
+        success: report.success,
+        command: report.command.clone(),
+        millis: report.elapsed.as_millis(),
+        kind: report.diagnosis.as_ref().map(|diagnosis| DiagnosisView {
+            code: diagnosis.kind.label(),
+            label: diagnosis.kind.label(),
+        }),
+        summary: report
+            .diagnosis
+            .as_ref()
+            .map(|diagnosis| diagnosis.summary.clone()),
+        hint: report.diagnosis.as_ref().map(|diagnosis| diagnosis.hint),
+        location: report
+            .diagnosis
+            .as_ref()
+            .and_then(|diagnosis| diagnosis.location.clone()),
+        scratch: report
+            .kept_scratch
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+    }
+}
+
+fn plan_view_for(plan: &Plan) -> PlanView {
+    PlanView {
+        state: "ready",
+        error: None,
+        notes: plan.notes.clone(),
+        files: plan
+            .changes
+            .iter()
+            .map(|change| FileView {
+                path: change.path.to_string_lossy().into_owned(),
+                kind: match change.kind {
+                    nhs_core::ChangeKind::Create => "create",
+                    nhs_core::ChangeKind::Replace => "replace",
+                },
+                added: change.added_lines,
+                removed: change.removed_lines,
+                diff: change.unified_diff.clone(),
+                noop: change.is_noop(),
+            })
+            .collect(),
+    }
 }
 
 fn apply_view(app: &App) -> ApplyView {

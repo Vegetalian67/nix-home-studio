@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::discovery::Layout;
 use crate::edit::diff;
+use crate::edit::hash::Sha256;
 use crate::env::EnvView;
 use crate::fs::FsView;
 use crate::proc::Stream;
@@ -195,6 +196,8 @@ pub struct DoctorUnknown {
 pub struct FormatPreview {
     pub file: PathBuf,
     pub changed: bool,
+    /// SHA-256 of the exact bytes this preview was produced from.
+    pub expected_sha256: Sha256,
     /// Unified diff for the read-only preview; empty when unchanged.
     pub diff: String,
 }
@@ -614,6 +617,7 @@ fn parse_nixfmt(file: &FileInput, outcome: &crate::proc::Outcome) -> ParseResult
     ParseResult::Preview(FormatPreview {
         file: file.path.clone(),
         changed,
+        expected_sha256: Sha256::of_bytes(&file.bytes),
         diff: if changed {
             diff::unified(old, &formatted, &file.path.to_string_lossy())
         } else {

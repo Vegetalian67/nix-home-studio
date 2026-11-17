@@ -20,21 +20,34 @@ use nhs_app::{
 };
 use nhs_core::catalog::{self, Catalog, Filters, HostPlatform};
 use nhs_core::discovery::{detect, GenerationState};
-use nhs_core::doctor::{self, DoctorLimits};
-use nhs_core::edit::{snapshot::SnapshotStore, EditEngine};
+use nhs_core::doctor::{self, DoctorLimits, DoctorRoot};
+use nhs_core::edit::snapshot::SnapshotStore;
+use nhs_core::edit::{EditEngine, Plan, StateLayout};
 use nhs_core::flake::{self, FileInput, FileState};
 use nhs_core::flow::{self, Prepared, Selection};
 use nhs_core::proc::{CancelToken, CommandSpec, Program, RealRunner, Runner, Stream};
 use nhs_core::validation;
-use nhs_core::{EnvView, FsView, Inventory, RealFs, StateLayout};
+use nhs_core::Sha256;
+use nhs_core::{EnvView, FsView, Inventory, RealFs};
 
 /// What the five flows need from the machine.
 pub struct Session {
     env: EnvView,
     state_dir: PathBuf,
-    /// The plan behind the current revision, kept between `plan` and `validate`.
+    /// The package plan behind the current revision.
     prepared: Mutex<Option<Prepared>>,
+    /// The dedicated format plan. Never shared with `prepared`.
+    doctor_fix: Mutex<Option<PreparedDoctorFix>>,
     cancel: CancelToken,
+}
+
+struct PreparedDoctorFix {
+    attempt: u64,
+    layout: nhs_core::discovery::Layout,
+    root: PathBuf,
+    path: PathBuf,
+    expected_sha256: Sha256,
+    plan: Plan,
 }
 
 impl Session {
@@ -58,6 +71,7 @@ impl Session {
             env,
             state_dir,
             prepared: Mutex::new(None),
+            doctor_fix: Mutex::new(None),
             cancel: CancelToken::new(),
         }
     }
@@ -72,6 +86,7 @@ impl Session {
             env,
             state_dir,
             prepared: Mutex::new(None),
+            doctor_fix: Mutex::new(None),
             cancel: CancelToken::new(),
         }
     }
@@ -124,6 +139,236 @@ impl Session {
             attempt,
             result: DoctorResult::Report(Box::new(report)),
         }
+    }
+
+    /// Build one reviewed nixfmt candidate. This is the only format entry point
+    /// and it never writes; it returns a plan for the app to review.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn build_doctor_fix(
+        &self,
+        attempt: u64,
+        layout: &nhs_core::discovery::Layout,
+        path: &Path,
+        expected_sha256: Sha256,
+    ) -> Event {
+        let root = match doctor::root_for_layout(layout) {
+            DoctorRoot::User(root) => RealFs.canonicalize(&root).unwrap_or(root),
+            DoctorRoot::SystemRootNotSupported => {
+                return Event::DoctorFixFailed {
+                    attempt,
+                    code: "system_root_not_supported".to_string(),
+                    detail: "system roots are not formatted".to_string(),
+                }
+            }
+            DoctorRoot::NoConfigRoot => {
+                return Event::DoctorFixFailed {
+                    attempt,
+                    code: "no_config_root".to_string(),
+                    detail: "no user configuration root".to_string(),
+                }
+            }
+        };
+        let bytes =
+            match bounded_format_read(&root, path, expected_sha256, &DoctorLimits::default()) {
+                Ok(bytes) => bytes,
+                Err((code, detail)) => {
+                    return Event::DoctorFixFailed {
+                        attempt,
+                        code,
+                        detail,
+                    }
+                }
+            };
+        let spec = CommandSpec::new(Program::Nixfmt, &root)
+            .with_stdin(bytes)
+            .with_timeout(Duration::from_millis(
+                DoctorLimits::default().per_tool_timeout_ms,
+            ))
+            .with_max_capture(DoctorLimits::default().max_capture_bytes);
+        let runner = RealRunner::new(&self.env);
+        let mut sink = |_stream: Stream, _line: &str| {};
+        let outcome = match runner.run(&spec, &self.cancel, &mut sink) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Event::DoctorFixFailed {
+                    attempt,
+                    code: "format_error".to_string(),
+                    detail: error.to_string(),
+                }
+            }
+        };
+        if outcome.cancelled || outcome.timed_out {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "format_error".to_string(),
+                detail: "nixfmt was cancelled or timed out".to_string(),
+            };
+        }
+        if outcome.truncated || !outcome.status.success() {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "format_error".to_string(),
+                detail: if outcome.truncated {
+                    "nixfmt output exceeded the capture limit".to_string()
+                } else {
+                    outcome
+                        .stderr
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or("nixfmt failed")
+                        .to_string()
+                },
+            };
+        }
+        let engine = EditEngine::new(
+            &RealFs,
+            StateLayout {
+                state_dir: self.state_dir.clone(),
+                config_root: root.clone(),
+            },
+        );
+        let change = match engine.stage(path, &outcome.stdout) {
+            Ok(change) => change,
+            Err(error) => {
+                return Event::DoctorFixFailed {
+                    attempt,
+                    code: "format_error".to_string(),
+                    detail: error.to_string(),
+                }
+            }
+        };
+        if change.expected_sha256 != Some(expected_sha256) {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "stale_candidate".to_string(),
+                detail: "the file changed after the Doctor report".to_string(),
+            };
+        }
+        let plan = engine.plan(vec![change]);
+        match self.doctor_fix.lock() {
+            Ok(mut slot) => {
+                *slot = Some(PreparedDoctorFix {
+                    attempt,
+                    layout: layout.clone(),
+                    root,
+                    path: path.to_path_buf(),
+                    expected_sha256,
+                    plan: plan.clone(),
+                });
+                Event::DoctorFixBuilt { attempt, plan }
+            }
+            Err(_) => Event::DoctorFixFailed {
+                attempt,
+                code: "format_error".to_string(),
+                detail: "the adapter's format slot is poisoned".to_string(),
+            },
+        }
+    }
+
+    /// Validate the dedicated format plan in a scratch copy.
+    #[must_use]
+    pub fn validate_doctor_fix(&self, attempt: u64, sink: &mut dyn FnMut(Stream, &str)) -> Event {
+        let Ok(guard) = self.doctor_fix.lock() else {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "format_error".to_string(),
+                detail: "the adapter's format slot is poisoned".to_string(),
+            };
+        };
+        let Some(prepared) = guard
+            .as_ref()
+            .filter(|prepared| prepared.attempt == attempt)
+        else {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "stale_candidate".to_string(),
+                detail: "there is no matching format plan".to_string(),
+            };
+        };
+        let env = self.env_with_toolchain();
+        let runner = RealRunner::new(&env);
+        match validation::validate(
+            &RealFs,
+            &prepared.layout,
+            &prepared.plan,
+            &self.state_dir,
+            &runner,
+            &self.cancel,
+            sink,
+        ) {
+            Ok(report) => Event::DoctorFixValidated { attempt, report },
+            Err(error) => Event::DoctorFixFailed {
+                attempt,
+                code: if matches!(error, validation::ValidationError::UnsupportedLayout { .. }) {
+                    "validation_unavailable".to_string()
+                } else {
+                    "validation_error".to_string()
+                },
+                detail: error.to_string(),
+            },
+        }
+    }
+
+    /// Commit the dedicated format plan after the app's gate has passed.
+    #[must_use]
+    pub fn apply_doctor_fix(&self, attempt: u64) -> Event {
+        let Ok(guard) = self.doctor_fix.lock() else {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "format_error".to_string(),
+                detail: "the adapter's format slot is poisoned".to_string(),
+            };
+        };
+        let Some(prepared) = guard
+            .as_ref()
+            .filter(|prepared| prepared.attempt == attempt)
+        else {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "stale_candidate".to_string(),
+                detail: "there is no matching format plan".to_string(),
+            };
+        };
+        if bounded_format_read(
+            &prepared.root,
+            &prepared.path,
+            prepared.expected_sha256,
+            &DoctorLimits::default(),
+        )
+        .is_err()
+        {
+            return Event::DoctorFixFailed {
+                attempt,
+                code: "stale_candidate".to_string(),
+                detail: "the file changed after the format plan".to_string(),
+            };
+        }
+        let engine = EditEngine::new(
+            &RealFs,
+            StateLayout {
+                state_dir: self.state_dir.clone(),
+                config_root: prepared.root.clone(),
+            },
+        );
+        let result = match engine.commit(&prepared.plan) {
+            Ok(applied) => ApplyResult::Applied {
+                snapshot_id: applied.snapshot_id,
+                written: applied.written,
+                inventory: self.read_inventory(),
+            },
+            Err(error) => ApplyResult::Failed {
+                message: error.to_string(),
+            },
+        };
+        drop(guard);
+        if matches!(result, ApplyResult::Applied { .. }) {
+            if let Ok(mut slot) = self.doctor_fix.lock() {
+                *slot = None;
+            }
+        }
+        Event::DoctorFixApplied { attempt, result }
     }
 
     /// Read the sidecar's managed block, read-only.
@@ -622,6 +867,42 @@ fn hit(hit: &catalog::Hit<'_>) -> PackageHit {
         license: hit.entry.license.clone(),
         platforms: hit.entry.platforms.clone(),
     }
+}
+
+fn bounded_format_read(
+    root: &Path,
+    path: &Path,
+    expected: Sha256,
+    limits: &DoctorLimits,
+) -> Result<Vec<u8>, (String, String)> {
+    let canonical = RealFs
+        .canonicalize(path)
+        .map_err(|error| ("stale_candidate".to_string(), error.to_string()))?;
+    if !canonical.starts_with(root) {
+        return Err((
+            "stale_candidate".to_string(),
+            "the file resolves outside the configuration root".to_string(),
+        ));
+    }
+    let metadata = RealFs
+        .metadata(&canonical)
+        .map_err(|error| ("stale_candidate".to_string(), error.to_string()))?;
+    if !metadata.is_file || metadata.len > limits.max_file_bytes {
+        return Err((
+            "stale_candidate".to_string(),
+            "the file is not a bounded regular file".to_string(),
+        ));
+    }
+    let bytes = RealFs
+        .read_bytes(&canonical)
+        .map_err(|error| ("stale_candidate".to_string(), error.to_string()))?;
+    if Sha256::of_bytes(&bytes) != expected {
+        return Err((
+            "stale_candidate".to_string(),
+            "the file changed after the Doctor report".to_string(),
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

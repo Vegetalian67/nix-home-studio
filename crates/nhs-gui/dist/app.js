@@ -8,7 +8,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const STATE_VERSION = 7;
+const STATE_VERSION = 8;
 
 // What this build of the window can draw. The backend advertises every capability
 // it implements (catalog, plan, validate, apply); a screen is only reachable once
@@ -258,6 +258,7 @@ function render(state) {
     notices: state.notices || [],
     flake: state.flake || null,
     doctor: state.doctor || null,
+    doctor_fix: state.doctor_fix || null,
   };
 
   const previous = captureFocus();
@@ -299,7 +300,7 @@ function render(state) {
     // While a job runs only cancellation is accepted; the backend refuses
     // anything else with `busy`. Applies cannot be interrupted, so no button is
     // offered for them rather than one that would fail.
-    if (state.busy.kind !== "apply") {
+    if (state.busy.kind !== "apply" && state.busy.kind !== "doctor_fix_apply") {
       actions.append(
         focusKey(
           el("button", {
@@ -1121,6 +1122,101 @@ function doctorNoToolRan(report) {
   );
 }
 
+function renderDoctorFix(state, panel) {
+  const fix = state.doctor_fix;
+  if (!fix) return;
+  panel.append(el("h3", { textContent: t("doctor_fix_heading") }));
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: translated(`doctor_fix_state_${fix.state}`, fix.state),
+    }),
+  );
+  if (fix.file) {
+    panel.append(el("p", { className: "path", textContent: t("doctor_fix_file", { file: fix.file }) }));
+  }
+  if (fix.error) {
+    panel.append(el("p", { className: "notice error", textContent: fix.error }));
+  }
+  if (fix.state === "stale") {
+    panel.append(el("p", { textContent: t("doctor_fix_stale") }));
+  }
+  if (fix.state === "validation_unavailable") {
+    panel.append(el("p", { textContent: t("doctor_fix_validation_unavailable") }));
+  }
+  if (fix.plan && fix.plan.files) {
+    for (const file of fix.plan.files) {
+      if (file.noop) continue;
+      panel.append(el("p", { className: "path", textContent: `${file.path} (${file.kind})` }));
+      if (file.diff) panel.append(el("pre", { className: "path", textContent: file.diff }));
+    }
+    const reviewed = focusKey(
+      el("input", {
+        type: "checkbox",
+        checked: fix.reviewed,
+        disabled: fix.state !== "ready",
+        id: "doctor-fix-reviewed",
+      }),
+      "doctor-fix-reviewed",
+    );
+    reviewed.addEventListener("change", () => dispatch({ kind: "doctor_fix_reviewed" }));
+    panel.append(
+      el("div", { className: "row" }, [
+        reviewed,
+        el("label", { htmlFor: "doctor-fix-reviewed", textContent: t("doctor_fix_review") }),
+      ]),
+    );
+    if (fix.state === "ready") {
+      panel.append(
+        focusKey(
+          el("button", {
+            className: "action",
+            type: "button",
+            textContent: t("doctor_fix_validate"),
+            disabled: !fix.reviewed,
+            onclick: () => dispatch({ kind: "doctor_fix_validate" }),
+          }),
+          "doctor-fix-validate",
+        ),
+      );
+    }
+    if (fix.state === "validated") {
+      panel.append(
+        focusKey(
+          el("button", {
+            className: "action",
+            type: "button",
+            textContent: t("doctor_fix_apply"),
+            disabled: !fix.reviewed,
+            onclick: () => dispatch({ kind: "doctor_fix_apply" }),
+          }),
+          "doctor-fix-apply",
+        ),
+      );
+    }
+  }
+  if (fix.validation) {
+    const validation = fix.validation;
+    panel.append(el("h3", { textContent: t("doctor_fix_validation") }));
+    panel.append(
+      el("p", {
+        textContent: validation.success
+          ? t("doctor_fix_state_validated")
+          : t("doctor_fix_validation_failed"),
+      }),
+    );
+    if (validation.command) {
+      panel.append(el("p", { className: "path", textContent: validation.command }));
+    }
+    if (validation.summary) {
+      panel.append(el("p", { className: "path", textContent: validation.summary }));
+    }
+  }
+  if (fix.state === "applied") {
+    panel.append(el("p", { textContent: t("doctor_fix_applied") }));
+  }
+}
+
 function renderDoctor(state, panel) {
   panel.append(el("h2", { textContent: t("doctor_heading") }));
   const doctor = state.doctor;
@@ -1141,6 +1237,7 @@ function renderDoctor(state, panel) {
   const report = doctor && doctor.report;
   if (!report) {
     panel.append(el("p", { className: "muted", textContent: t("doctor_no_report") }));
+    renderDoctorFix(state, panel);
     return;
   }
   panel.append(el("p", { className: "path", textContent: t("doctor_root", { root: report.root }) }));
@@ -1213,8 +1310,32 @@ function renderDoctor(state, panel) {
       if (preview.changed && preview.diff) {
         panel.append(el("pre", { className: "path", textContent: preview.diff }));
       }
+      if (
+        preview.changed &&
+        doctor.format_available &&
+        state.capabilities &&
+        state.capabilities.doctor
+      ) {
+        panel.append(
+          focusKey(
+            el("button", {
+              className: "action",
+              type: "button",
+              textContent: t("doctor_format"),
+              onclick: () =>
+                dispatch({
+                  kind: "doctor_format",
+                  path: preview.file,
+                  hash: preview.expected_sha256,
+                }),
+            }),
+            "doctor-format",
+          ),
+        );
+      }
     }
   }
+  renderDoctorFix(state, panel);
 
   if (report.unknowns && report.unknowns.length > 0) {
     panel.append(el("h3", { textContent: t("doctor_unknowns") }));

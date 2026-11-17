@@ -115,7 +115,12 @@ function report() {
       },
     ],
     previews: [
-      { file, changed: true, diff: "--- old\n+++ new\n" },
+      {
+        file,
+        changed: true,
+        expected_sha256: "0".repeat(64),
+        diff: "--- old\n+++ new\n",
+      },
     ],
     limits: {
       max_files: 128,
@@ -173,6 +178,105 @@ for (const needle of [
 }
 if (findAll(panel, (node) => node.tagName === "BUTTON").length !== 0) {
   fail("the Doctor page must not offer edit/fix/apply buttons");
+}
+
+// A format control exists only for a changed preview and an available nixfmt.
+const formatState = base({
+  state: "complete",
+  attempt: 1,
+  has_root: true,
+  format_available: true,
+  error: null,
+  report: report(),
+});
+const formatPanel = render(formatState);
+const formatButton = find(
+  formatPanel,
+  (node) => node.tagName === "BUTTON" && node.textContent === "Format file",
+);
+if (!formatButton) fail("changed preview must offer a Format file control");
+if (findAll(formatPanel, (node) => node.tagName === "BUTTON").length !== 1) {
+  fail("the preview must not offer statix/deadnix fix controls");
+}
+
+const planView = {
+  state: "ready",
+  error: null,
+  notes: [],
+  files: [
+    {
+      path: "/home/tester/.config/home-manager/home.nix",
+      kind: "replace",
+      added: 1,
+      removed: 1,
+      diff: "--- old\n+++ new\n",
+      noop: false,
+    },
+  ],
+};
+const fixBase = (state, reviewed = false) => {
+  const value = base({
+    state: "complete",
+    attempt: 1,
+    has_root: true,
+    format_available: true,
+    error: null,
+    report: report(),
+  });
+  value.doctor_fix = {
+    state,
+    attempt: 1,
+    file: "/home/tester/.config/home-manager/home.nix",
+    reviewed,
+    error: null,
+    plan: planView,
+    validation: null,
+  };
+  return value;
+};
+const readyPanel = render(fixBase("ready", false));
+const validateButton = find(
+  readyPanel,
+  (node) => node.tagName === "BUTTON" && node.textContent === "Validate formatting",
+);
+if (!validateButton || !validateButton.disabled) {
+  fail("validate must be disabled before reviewing the formatting diff");
+}
+if (find(readyPanel, (node) => node.tagName === "BUTTON" && node.textContent === "Apply formatting")) {
+  fail("apply must not appear before validation");
+}
+const reviewedPanel = render(fixBase("ready", true));
+const enabledValidate = find(
+  reviewedPanel,
+  (node) => node.tagName === "BUTTON" && node.textContent === "Validate formatting",
+);
+if (!enabledValidate || enabledValidate.disabled) {
+  fail("validate must be enabled after reviewing");
+}
+const validatedPanel = render(fixBase("validated", true));
+if (
+  !find(validatedPanel, (node) => node.tagName === "BUTTON" && node.textContent === "Apply formatting")
+) {
+  fail("validated formatting must offer Apply");
+}
+const unavailablePanel = render(fixBase("validation_unavailable", true));
+if (!unavailablePanel.textContent.includes("Validation is unavailable")) {
+  fail("validation-unavailable formatting state missing");
+}
+if (find(unavailablePanel, (node) => node.tagName === "BUTTON" && node.textContent === "Apply formatting")) {
+  fail("validation-unavailable formatting must not offer Apply");
+}
+const failedFix = fixBase("failed", false);
+failedFix.doctor_fix.error = "format_error: nixfmt failed";
+const failedPanel = render(failedFix);
+if (!failedPanel.textContent.includes("format_error")) fail("format-error detail missing");
+if (find(failedPanel, (node) => node.tagName === "BUTTON" && node.textContent === "Apply formatting")) {
+  fail("failed formatting must not offer Apply");
+}
+const stalePanel = render(fixBase("stale", false));
+if (!stalePanel.textContent.includes("re-run Doctor")) fail("stale formatting state missing");
+if (find(stalePanel, (node) => node.tagName === "BUTTON" && node.textContent === "Apply formatting")) {
+  fail("stale formatting must not offer Apply");
 }
 
 const absentReport = JSON.parse(JSON.stringify(report()));

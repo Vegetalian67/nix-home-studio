@@ -123,6 +123,7 @@ impl Service {
     ///
     /// # Errors
     /// `busy` while a background job runs, `internal` on a poisoned lock.
+    #[allow(clippy::too_many_lines)]
     pub fn dispatch(&self, event: Event) -> Result<UiState, BridgeError> {
         let mut core = self.lock()?;
         if let Some(running) = core.running {
@@ -173,6 +174,40 @@ impl Service {
                     job = Some((
                         core.register("doctor", 0, attempt),
                         Intent::LoadDoctor { attempt, root },
+                    ));
+                    break;
+                }
+                Intent::BuildDoctorFix {
+                    attempt,
+                    layout,
+                    path,
+                    expected_sha256,
+                } => {
+                    self.inner.session.reset_cancel();
+                    job = Some((
+                        core.register("doctor_fix_build", 0, attempt),
+                        Intent::BuildDoctorFix {
+                            attempt,
+                            layout,
+                            path,
+                            expected_sha256,
+                        },
+                    ));
+                    break;
+                }
+                Intent::ValidateDoctorFix { attempt } => {
+                    self.inner.session.reset_cancel();
+                    job = Some((
+                        core.register("doctor_fix_validate", 0, attempt),
+                        Intent::ValidateDoctorFix { attempt },
+                    ));
+                    break;
+                }
+                Intent::ApplyDoctorFix { attempt } => {
+                    self.inner.session.reset_cancel();
+                    job = Some((
+                        core.register("doctor_fix_apply", 0, attempt),
+                        Intent::ApplyDoctorFix { attempt },
                     ));
                     break;
                 }
@@ -283,6 +318,24 @@ impl Inner {
             }
             Intent::Apply { revision } => self.session.apply(revision),
             Intent::LoadDoctor { attempt, root } => self.session.doctor(attempt, &root),
+            Intent::BuildDoctorFix {
+                attempt,
+                layout,
+                path,
+                expected_sha256,
+            } => self
+                .session
+                .build_doctor_fix(attempt, &layout, &path, expected_sha256),
+            Intent::ValidateDoctorFix { attempt } => {
+                let mut sink = |stream: Stream, text: &str| {
+                    buffer.push(stream, text);
+                    if buffer.ready() {
+                        self.flush(buffer.take());
+                    }
+                };
+                self.session.validate_doctor_fix(attempt, &mut sink)
+            }
+            Intent::ApplyDoctorFix { attempt } => self.session.apply_doctor_fix(attempt),
             _ => Event::Progress("the worker was handed an intent it cannot run".to_string()),
         }
     }
@@ -342,6 +395,16 @@ impl Inner {
                                 .to_string(),
                         },
                     });
+                } else if matches!(
+                    running.kind,
+                    "doctor_fix_build" | "doctor_fix_validate" | "doctor_fix_apply"
+                ) {
+                    core.app.handle(Event::DoctorFixFailed {
+                        attempt: running.attempt,
+                        code: "worker_start_failed".to_string(),
+                        detail: "the background worker could not start; nothing was written"
+                            .to_string(),
+                    });
                 } else {
                     core.app.handle(Event::Progress(
                         "the background worker could not start; nothing was changed".to_string(),
@@ -395,7 +458,7 @@ impl Core {
 /// offering cancellation for them would be dishonest.
 #[must_use]
 pub fn job_is_cancellable(kind: &str) -> bool {
-    kind != "apply"
+    kind != "apply" && kind != "doctor_fix_apply"
 }
 
 /// Bounded buffer for streamed log lines, safe to touch from the sink and from

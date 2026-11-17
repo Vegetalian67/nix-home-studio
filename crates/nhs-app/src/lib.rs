@@ -32,6 +32,7 @@ use nhs_core::doctor::{self, DoctorReport, DoctorRoot, DoctorState};
 use nhs_core::edit::Plan;
 use nhs_core::flake::FlakeSnapshot;
 use nhs_core::validation::ValidationReport;
+use nhs_core::Sha256;
 use nhs_core::{Inventory, Setting};
 
 /// How many log lines the view model keeps before dropping the oldest.
@@ -105,6 +106,56 @@ pub enum DoctorResult {
     Failed { code: String, detail: String },
 }
 
+/// Dedicated state for the reviewed `nixfmt` change. It is deliberately
+/// separate from `PlanState`/`ReviewState`/`ApplyState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DoctorFixState {
+    #[default]
+    None,
+    Pending,
+    Ready,
+    Validating,
+    Validated,
+    ValidationFailed,
+    Applying,
+    Applied,
+    Stale,
+    Failed,
+    ValidationUnavailable,
+}
+
+impl DoctorFixState {
+    #[must_use]
+    pub fn state_code(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Validating => "validating",
+            Self::Validated => "validated",
+            Self::ValidationFailed => "validation_failed",
+            Self::Applying => "applying",
+            Self::Applied => "applied",
+            Self::Stale => "stale",
+            Self::Failed => "failed",
+            Self::ValidationUnavailable => "validation_unavailable",
+        }
+    }
+}
+
+/// The format-fix state exposed to the UI. The plan is a `FileChange` created
+/// by `EditEngine::stage`; no other writer is involved.
+#[derive(Debug, Clone, Default)]
+pub struct DoctorFix {
+    pub state: DoctorFixState,
+    pub attempt: u64,
+    pub file: Option<PathBuf>,
+    pub plan: Option<Plan>,
+    pub validation: Option<ValidationReport>,
+    pub reviewed: bool,
+    pub error: Option<String>,
+}
+
 /// Why an action was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalCode {
@@ -124,6 +175,10 @@ pub enum RefusalCode {
     InventoryPending,
     /// A plan-time fresh read no longer manages a package the user removed.
     InventoryChanged,
+    DoctorFixUnavailable,
+    DoctorFixNotValidated,
+    DoctorFixNotReviewed,
+    DoctorFixStale,
 }
 
 impl RefusalCode {
@@ -144,6 +199,10 @@ impl RefusalCode {
             Self::InventoryInvalid => "inventory_invalid",
             Self::InventoryPending => "inventory_pending",
             Self::InventoryChanged => "inventory_changed",
+            Self::DoctorFixUnavailable => "doctor_fix_unavailable",
+            Self::DoctorFixNotValidated => "doctor_fix_not_validated",
+            Self::DoctorFixNotReviewed => "doctor_fix_not_reviewed",
+            Self::DoctorFixStale => "doctor_fix_stale",
         }
     }
 
@@ -154,15 +213,17 @@ impl RefusalCode {
             Self::EmptySelection => strings::EMPTY_SELECTION,
             Self::NoPlan => strings::NO_PLAN,
             Self::PlanNotReady => strings::PLAN_NOT_READY,
-            Self::NotValidated => strings::NOT_VALIDATED,
+            Self::NotValidated | Self::DoctorFixNotValidated => strings::NOT_VALIDATED,
             Self::ValidationFailed => strings::VALIDATION_FAILED,
-            Self::DiffNotReviewed => strings::DIFF_NOT_REVIEWED,
+            Self::DiffNotReviewed | Self::DoctorFixNotReviewed => strings::DIFF_NOT_REVIEWED,
             Self::NotConfirmed => strings::NOT_CONFIRMED,
             Self::LayoutNotEditable => strings::LAYOUT_NOT_EDITABLE,
             Self::AlreadyApplied => strings::ALREADY_APPLIED,
             Self::InventoryInvalid => strings::INVENTORY_INVALID,
             Self::InventoryPending => strings::INVENTORY_PENDING,
             Self::InventoryChanged => strings::INVENTORY_CHANGED,
+            Self::DoctorFixUnavailable => strings::DOCTOR_FIX_UNAVAILABLE,
+            Self::DoctorFixStale => strings::PLAN_STALE,
         }
     }
 }
@@ -217,6 +278,17 @@ pub enum Intent {
     /// Run one bounded, read-only Doctor pass over the already-approved user
     /// root. The adapter never re-detects or scans a system root.
     LoadDoctor { attempt: u64, root: PathBuf },
+    /// Build a format candidate for one changed Doctor preview.
+    BuildDoctorFix {
+        attempt: u64,
+        layout: Layout,
+        path: PathBuf,
+        expected_sha256: Sha256,
+    },
+    /// Validate the dedicated format plan in a scratch copy.
+    ValidateDoctorFix { attempt: u64 },
+    /// Commit the validated format plan through `EditEngine`.
+    ApplyDoctorFix { attempt: u64 },
 }
 
 /// What came back from the state machine.
@@ -571,6 +643,7 @@ pub struct App {
     doctor_status: DoctorStatus,
     doctor_attempt: u64,
     doctor_error: Option<String>,
+    doctor_fix: DoctorFix,
 }
 
 impl Default for App {
@@ -611,6 +684,7 @@ impl App {
             doctor_status: DoctorStatus::Idle,
             doctor_attempt: 0,
             doctor_error: None,
+            doctor_fix: DoctorFix::default(),
         }
     }
 
@@ -811,6 +885,25 @@ impl App {
     /// Doctor is available only for editable user roots, never for a system
     /// (`FlakeNixos`) root.
     #[must_use]
+    pub fn doctor_fix(&self) -> &DoctorFix {
+        &self.doctor_fix
+    }
+
+    #[must_use]
+    pub fn doctor_format_available(&self) -> bool {
+        self.doctor_available()
+            && self.doctor.as_ref().is_some_and(|report| {
+                report.tools.iter().any(|tool| {
+                    tool.id == nhs_core::doctor::ToolId::Nixfmt
+                        && matches!(
+                            tool.availability,
+                            nhs_core::doctor::ToolAvailability::Found { .. }
+                        )
+                })
+            })
+    }
+
+    #[must_use]
     pub fn doctor_available(&self) -> bool {
         self.discovery.as_ref().is_some_and(|found| {
             matches!(
@@ -945,6 +1038,7 @@ impl App {
                     self.doctor_status = DoctorStatus::Idle;
                     self.doctor_error = None;
                     self.doctor_attempt = self.doctor_attempt.saturating_add(1);
+                    self.reset_doctor_fix();
                     self.invalidate_selection();
                 }
                 // The layout is known now, so the next fact is what its sidecar
@@ -1008,6 +1102,7 @@ impl App {
                 self.doctor_status = DoctorStatus::Idle;
                 self.doctor_error = None;
                 self.doctor_attempt = self.doctor_attempt.saturating_add(1);
+                self.reset_doctor_fix();
                 // The layout is unreadable, so a plan, validation or
                 // confirmation built before the failure cannot be trusted.
                 // The explicit sets stay: they are the user's edits, not a
@@ -1371,6 +1466,7 @@ impl App {
             }
             Event::DoctorRequested => {
                 self.step = Step::Doctor;
+                self.reset_doctor_fix();
                 self.doctor_attempt = self.doctor_attempt.saturating_add(1);
                 let attempt = self.doctor_attempt;
                 self.doctor = None;
@@ -1401,6 +1497,7 @@ impl App {
                 self.step = Step::Doctor;
                 self.doctor = None;
                 self.doctor_error = None;
+                self.reset_doctor_fix();
                 match result {
                     DoctorResult::Report(report) => {
                         let status = match report.state {
@@ -1432,9 +1529,149 @@ impl App {
                 }
                 Response::none()
             }
+            Event::DoctorFixRequested {
+                path,
+                expected_sha256,
+            } => {
+                let Some(report) = self.doctor.as_ref() else {
+                    return Response::refuse(RefusalCode::DoctorFixUnavailable);
+                };
+                let Some(preview) = report.previews.iter().find(|preview| {
+                    preview.file == path
+                        && preview.expected_sha256 == expected_sha256
+                        && preview.changed
+                }) else {
+                    return Response::refuse(RefusalCode::DoctorFixUnavailable);
+                };
+                let file = preview.file.clone();
+                if !self.doctor_format_available() {
+                    return Response::refuse(RefusalCode::DoctorFixUnavailable);
+                }
+                let Some(layout) = self.discovery.as_ref().map(|found| found.layout.clone()) else {
+                    return Response::refuse(RefusalCode::DoctorFixUnavailable);
+                };
+                self.reset_doctor_fix();
+                let attempt = self.doctor_fix.attempt;
+                self.doctor_fix = DoctorFix {
+                    state: DoctorFixState::Pending,
+                    attempt,
+                    file: Some(file),
+                    ..DoctorFix::default()
+                };
+                Response::intent(Intent::BuildDoctorFix {
+                    attempt,
+                    layout,
+                    path,
+                    expected_sha256,
+                })
+            }
+            Event::DoctorFixBuilt { attempt, plan } => {
+                if attempt != self.doctor_fix.attempt
+                    || self.doctor_fix.state != DoctorFixState::Pending
+                {
+                    return Response::none();
+                }
+                self.doctor_fix.plan = Some(plan);
+                self.doctor_fix.state = DoctorFixState::Ready;
+                Response::none()
+            }
+            Event::DoctorFixFailed {
+                attempt,
+                code,
+                detail,
+            } => {
+                if attempt != self.doctor_fix.attempt {
+                    return Response::none();
+                }
+                self.doctor_fix.plan = None;
+                self.doctor_fix.validation = None;
+                self.doctor_fix.reviewed = false;
+                self.doctor_fix.error = Some(if detail.is_empty() {
+                    code.clone()
+                } else {
+                    format!("{code}: {detail}")
+                });
+                self.doctor_fix.state = match code.as_str() {
+                    "stale_candidate" => DoctorFixState::Stale,
+                    "validation_unavailable" => DoctorFixState::ValidationUnavailable,
+                    _ => DoctorFixState::Failed,
+                };
+                Response::none()
+            }
+            Event::DoctorFixReviewed => {
+                if self.doctor_fix.state == DoctorFixState::Ready {
+                    self.doctor_fix.reviewed = true;
+                }
+                Response::none()
+            }
+            Event::DoctorFixValidationRequested => {
+                if self.doctor_fix.state != DoctorFixState::Ready || !self.doctor_fix.reviewed {
+                    return Response::refuse(if self.doctor_fix.reviewed {
+                        RefusalCode::DoctorFixNotValidated
+                    } else {
+                        RefusalCode::DoctorFixNotReviewed
+                    });
+                }
+                self.doctor_fix.state = DoctorFixState::Validating;
+                Response::intent(Intent::ValidateDoctorFix {
+                    attempt: self.doctor_fix.attempt,
+                })
+            }
+            Event::DoctorFixValidated { attempt, report } => {
+                if attempt != self.doctor_fix.attempt
+                    || self.doctor_fix.state != DoctorFixState::Validating
+                {
+                    return Response::none();
+                }
+                let success = report.success;
+                self.doctor_fix.validation = Some(report);
+                self.doctor_fix.state = if success {
+                    DoctorFixState::Validated
+                } else {
+                    DoctorFixState::ValidationFailed
+                };
+                Response::none()
+            }
+            Event::DoctorFixApplyRequested => {
+                if self.doctor_fix.state != DoctorFixState::Validated {
+                    return Response::refuse(RefusalCode::DoctorFixNotValidated);
+                }
+                if !self.doctor_fix.reviewed {
+                    return Response::refuse(RefusalCode::DoctorFixNotReviewed);
+                }
+                self.doctor_fix.state = DoctorFixState::Applying;
+                Response::intent(Intent::ApplyDoctorFix {
+                    attempt: self.doctor_fix.attempt,
+                })
+            }
+            Event::DoctorFixApplied { attempt, result } => {
+                if attempt != self.doctor_fix.attempt
+                    || self.doctor_fix.state != DoctorFixState::Applying
+                {
+                    return Response::none();
+                }
+                match result {
+                    ApplyResult::Applied { .. } => {
+                        self.doctor_fix.state = DoctorFixState::Applied;
+                        self.doctor_fix.error = None;
+                        // The file changed; the preview and its hash are stale.
+                        self.doctor = None;
+                        self.doctor_status = DoctorStatus::Idle;
+                        self.doctor_attempt = self.doctor_attempt.saturating_add(1);
+                    }
+                    ApplyResult::Failed { message } => {
+                        self.doctor_fix.state = DoctorFixState::Failed;
+                        self.doctor_fix.error = Some(message);
+                    }
+                }
+                Response::none()
+            }
             Event::StepRequested(step) => {
                 if step == Step::Doctor {
                     return self.handle(Event::DoctorRequested);
+                }
+                if self.doctor_fix.state != DoctorFixState::None {
+                    self.reset_doctor_fix();
                 }
                 if step == Step::Confirm {
                     // Navigation must not be a way around the review gate.
@@ -1524,6 +1761,16 @@ struct LayoutIdentity {
     host: Option<String>,
     user: Option<String>,
     profile_dir: Option<PathBuf>,
+}
+
+impl App {
+    fn reset_doctor_fix(&mut self) {
+        let attempt = self.doctor_fix.attempt.saturating_add(1);
+        self.doctor_fix = DoctorFix {
+            attempt,
+            ..DoctorFix::default()
+        };
+    }
 }
 
 fn doctor_partial_status(report: &DoctorReport) -> DoctorStatus {
@@ -1660,6 +1907,30 @@ pub enum Event {
     DoctorFinished {
         attempt: u64,
         result: DoctorResult,
+    },
+    DoctorFixRequested {
+        path: PathBuf,
+        expected_sha256: Sha256,
+    },
+    DoctorFixBuilt {
+        attempt: u64,
+        plan: Plan,
+    },
+    DoctorFixFailed {
+        attempt: u64,
+        code: String,
+        detail: String,
+    },
+    DoctorFixReviewed,
+    DoctorFixValidationRequested,
+    DoctorFixValidated {
+        attempt: u64,
+        report: ValidationReport,
+    },
+    DoctorFixApplyRequested,
+    DoctorFixApplied {
+        attempt: u64,
+        result: ApplyResult,
     },
     HistoryLoaded {
         generations: Vec<GenerationSummary>,

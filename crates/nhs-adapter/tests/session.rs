@@ -26,6 +26,7 @@ use nhs_app::{
 };
 use nhs_core::catalog::Filters;
 use nhs_core::proc::{CancelToken, CommandSpec, Outcome, Program, RunError, Runner, Stream};
+use nhs_core::Sha256;
 
 struct FakeRunner {
     stdout: String,
@@ -138,6 +139,42 @@ fn fake_toolchain(directory: &Path) -> PathBuf {
 /// A session whose `PATH` holds only the fake toolchain.
 fn session_with_fake(fixture: &Fixture) -> Session {
     let bin = fake_toolchain(fixture.dir.path());
+    let env = nhs_core::EnvView {
+        home: fixture.home.clone(),
+        user: Some("tester".to_string()),
+        path_entries: vec![bin],
+        xdg_config_home: None,
+        xdg_state_home: None,
+        store_root: fixture.dir.path().join("store"),
+    };
+    Session::with_env(env, fixture.state.clone())
+}
+
+fn fake_format_toolchain(directory: &Path, sentinel: &Path) -> PathBuf {
+    let bin = directory.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let nixfmt = bin.join("nixfmt");
+    fs::write(
+        &nixfmt,
+        format!(
+            "#!/bin/sh\nset -u\nif [ \"$#\" -ne 0 ]; then touch '{}'; exit 99; fi\nsed 's/24.05/24.11/'\n",
+            sentinel.display()
+        ),
+    )
+    .expect("nixfmt");
+    let mut permissions = fs::metadata(&nixfmt).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&nixfmt, permissions).expect("chmod");
+    let home_manager = bin.join("home-manager");
+    fs::write(&home_manager, "#!/bin/sh\nexit 0\n").expect("home-manager");
+    let mut permissions = fs::metadata(&home_manager).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&home_manager, permissions).expect("chmod");
+    bin
+}
+
+fn format_session(fixture: &Fixture, sentinel: &Path) -> Session {
+    let bin = fake_format_toolchain(fixture.dir.path(), sentinel);
     let env = nhs_core::EnvView {
         home: fixture.home.clone(),
         user: Some("tester".to_string()),
@@ -935,5 +972,229 @@ fn doctor_runs_read_only_for_a_user_root_and_does_not_need_tools() {
             assert!(!report.files.is_empty(), "home.nix must be inventoried");
         }
         other => panic!("expected a Doctor report, got {other:?}"),
+    }
+}
+
+#[test]
+fn format_fix_builds_validates_and_applies_through_the_edit_engine() {
+    let fixture = Fixture::classic();
+    let home = fixture.config().join("home.nix");
+    fs::write(
+        &home,
+        "{ pkgs, ... }:\n{\n  imports = [ ];\n  home.stateVersion = \"24.05\";\n}\n",
+    )
+    .expect("home with version");
+    let original = fs::read_to_string(&home).expect("original");
+    let sentinel = fixture.dir.path().join("FORMAT_WROTE");
+    let session = format_session(&fixture, &sentinel);
+    let layout = nhs_core::discovery::Layout::ClassicHome {
+        main_file: home.clone(),
+    };
+    let expected = Sha256::of_bytes(original.as_bytes());
+
+    let built = match session.build_doctor_fix(1, &layout, &home, expected) {
+        Event::DoctorFixBuilt { attempt: 1, plan } => plan,
+        other => panic!("expected DoctorFixBuilt, got {other:?}"),
+    };
+    assert_eq!(built.changes.len(), 1);
+    assert_eq!(built.changes[0].expected_sha256, Some(expected));
+    assert_eq!(
+        fs::read_to_string(&home).expect("disk unchanged"),
+        original,
+        "staging must not write the file"
+    );
+    assert!(
+        !sentinel.exists(),
+        "nixfmt must not receive a path argument"
+    );
+
+    let mut sink = |_: nhs_core::proc::Stream, _: &str| {};
+    match session.validate_doctor_fix(1, &mut sink) {
+        Event::DoctorFixValidated { report, .. } => assert!(report.success, "{report:?}"),
+        other => panic!("expected DoctorFixValidated, got {other:?}"),
+    }
+    match session.apply_doctor_fix(1) {
+        Event::DoctorFixApplied {
+            result: ApplyResult::Applied { written, .. },
+            ..
+        } => assert_eq!(written, vec![home.clone()]),
+        other => panic!("expected DoctorFixApplied, got {other:?}"),
+    }
+    assert!(fs::read_to_string(&home)
+        .expect("formatted")
+        .contains("24.11"));
+}
+
+#[test]
+fn format_fix_stale_hash_runs_no_tool_and_keeps_the_file() {
+    let fixture = Fixture::classic();
+    let home = fixture.config().join("home.nix");
+    let original = fs::read_to_string(&home).expect("original");
+    let sentinel = fixture.dir.path().join("FORMAT_WROTE");
+    let session = format_session(&fixture, &sentinel);
+    let layout = nhs_core::discovery::Layout::ClassicHome {
+        main_file: home.clone(),
+    };
+    let wrong = Sha256::of_bytes(b"not these bytes");
+    match session.build_doctor_fix(1, &layout, &home, wrong) {
+        Event::DoctorFixFailed {
+            attempt: 1, code, ..
+        } => assert_eq!(code, "stale_candidate"),
+        other => panic!("expected stale DoctorFixFailed, got {other:?}"),
+    }
+    assert!(!sentinel.exists(), "no tool may run for a stale candidate");
+    assert_eq!(fs::read_to_string(&home).expect("unchanged"), original);
+    match session.apply_doctor_fix(1) {
+        Event::DoctorFixFailed { code, .. } => assert_eq!(code, "stale_candidate"),
+        other => panic!("a stale candidate must not leave a format plan: {other:?}"),
+    }
+    match session.apply(1) {
+        Event::ApplyFinished {
+            result: ApplyResult::Failed { .. },
+            ..
+        } => {}
+        other => panic!("a stale candidate must not leave a package plan: {other:?}"),
+    }
+}
+
+#[test]
+fn package_and_format_plans_do_not_cross_apply() {
+    let fixture = Fixture::classic();
+    let home = fixture.config().join("home.nix");
+    let original = fs::read_to_string(&home).expect("original");
+    let sentinel = fixture.dir.path().join("FORMAT_WROTE");
+    let session = format_session(&fixture, &sentinel);
+    let layout = nhs_core::discovery::Layout::ClassicHome {
+        main_file: home.clone(),
+    };
+
+    match session.apply(1) {
+        Event::ApplyFinished {
+            result: ApplyResult::Failed { .. },
+            ..
+        } => {}
+        other => panic!("a format-only tree must not have a package plan: {other:?}"),
+    }
+    match session.apply_doctor_fix(1) {
+        Event::DoctorFixFailed { code, .. } => assert_eq!(code, "stale_candidate"),
+        other => panic!("no format plan exists yet: {other:?}"),
+    }
+
+    let built =
+        match session.build_doctor_fix(1, &layout, &home, Sha256::of_bytes(original.as_bytes())) {
+            Event::DoctorFixBuilt { plan, .. } => plan,
+            other => panic!("expected DoctorFixBuilt, got {other:?}"),
+        };
+    assert_eq!(built.changes.len(), 1);
+    match session.apply(1) {
+        Event::ApplyFinished {
+            result: ApplyResult::Failed { .. },
+            ..
+        } => {}
+        other => panic!("the package path must not see the format plan: {other:?}"),
+    }
+}
+
+#[test]
+fn format_fix_never_reaches_a_system_root() {
+    let fixture = Fixture::classic();
+    let home = fixture.config().join("home.nix");
+    let sentinel = fixture.dir.path().join("FORMAT_WROTE");
+    let session = format_session(&fixture, &sentinel);
+    let layout = nhs_core::discovery::Layout::FlakeNixos {
+        root: PathBuf::from("/etc/nixos"),
+        main_file: PathBuf::from("/etc/nixos/flake.nix"),
+        host: "box".to_string(),
+        user: "tester".to_string(),
+    };
+    match session.build_doctor_fix(1, &layout, &home, Sha256::of_bytes(b"bytes")) {
+        Event::DoctorFixFailed { code, .. } => {
+            assert_eq!(code, "system_root_not_supported")
+        }
+        other => panic!("system root must not format: {other:?}"),
+    }
+    assert!(!sentinel.exists());
+}
+
+#[test]
+fn format_fix_apply_refuses_if_the_file_changed_after_the_plan() {
+    let fixture = Fixture::classic();
+    let home = fixture.config().join("home.nix");
+    fs::write(
+        &home,
+        "{ pkgs, ... }:\n{\n  imports = [ ];\n  home.stateVersion = \"24.05\";\n}\n",
+    )
+    .expect("home");
+    let original = fs::read_to_string(&home).expect("original");
+    let sentinel = fixture.dir.path().join("FORMAT_WROTE");
+    let session = format_session(&fixture, &sentinel);
+    let layout = nhs_core::discovery::Layout::ClassicHome {
+        main_file: home.clone(),
+    };
+    match session.build_doctor_fix(1, &layout, &home, Sha256::of_bytes(original.as_bytes())) {
+        Event::DoctorFixBuilt { .. } => {}
+        other => panic!("expected DoctorFixBuilt, got {other:?}"),
+    }
+    fs::write(&home, "changed outside\n").expect("external change");
+    match session.apply_doctor_fix(1) {
+        Event::DoctorFixFailed { code, .. } => assert_eq!(code, "stale_candidate"),
+        other => panic!("expected stale apply refusal, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&home).expect("external change kept"),
+        "changed outside\n"
+    );
+}
+
+#[test]
+fn format_validation_uses_the_store_toolchain_when_path_is_empty() {
+    let fixture = Fixture::classic();
+    let home = fixture.config().join("home.nix");
+    fs::write(
+        &home,
+        "{ pkgs, ... }:\n{\n  imports = [ ];\n  home.stateVersion = \"24.05\";\n}\n",
+    )
+    .expect("home");
+    let original = fs::read_to_string(&home).expect("original");
+
+    let store_bin = fixture.dir.path().join("store/abc-home-manager-1.0/bin");
+    fs::create_dir_all(&store_bin).expect("store bin");
+    let store_tool = store_bin.join("home-manager");
+    fs::write(&store_tool, "#!/bin/sh\nexit 0\n").expect("store home-manager");
+    let mut permissions = fs::metadata(&store_tool).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&store_tool, permissions).expect("chmod");
+
+    let path_bin = fixture.dir.path().join("path-bin");
+    fs::create_dir_all(&path_bin).expect("path bin");
+    let nixfmt = path_bin.join("nixfmt");
+    fs::write(&nixfmt, "#!/bin/sh\nsed 's/24.05/24.11/'\n").expect("nixfmt");
+    let mut permissions = fs::metadata(&nixfmt).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&nixfmt, permissions).expect("chmod");
+
+    let env = nhs_core::EnvView {
+        home: fixture.home.clone(),
+        user: Some("tester".to_string()),
+        path_entries: vec![path_bin],
+        xdg_config_home: None,
+        xdg_state_home: None,
+        store_root: fixture.dir.path().join("store"),
+    };
+    let session = Session::with_env(env, fixture.state.clone());
+    let layout = nhs_core::discovery::Layout::ClassicHome {
+        main_file: home.clone(),
+    };
+    assert!(matches!(
+        session.build_doctor_fix(1, &layout, &home, Sha256::of_bytes(original.as_bytes())),
+        Event::DoctorFixBuilt { .. }
+    ));
+    let mut sink = |_: nhs_core::proc::Stream, _: &str| {};
+    match session.validate_doctor_fix(1, &mut sink) {
+        Event::DoctorFixValidated { report, .. } => assert!(
+            report.success,
+            "the store-resolved home-manager must validate the format plan"
+        ),
+        other => panic!("expected format validation, got {other:?}"),
     }
 }

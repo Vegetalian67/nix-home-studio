@@ -449,12 +449,16 @@ in M9: their fixes are text suggestions only. `nixd`/`nil` never get a fix path.
 - A `FlakeNixos` discovery yields `state = "system_root_not_supported"`, a
   short “NixOS system diagnosis needs its own safety review” reason, zero
   diagnostics, zero processes and no report body. It is not a clean result.
-- `STATE_VERSION` becomes `7`; `UiState.doctor: Option<DoctorView>`.
+- `STATE_VERSION` becomes `8`; `UiState.doctor: Option<DoctorView>` and `UiState.doctor_fix: Option<DoctorFixView>`.
 - `DoctorView` fields: stable `state` code, `report` (or null), `attempt`,
-  `has_root`, and `error`. The report carries `tools`, `diagnostics`, `files`,
-  `limits` and `unknowns`; cancellation is represented by
-  `state: "cancelled"`, not a separate field. Front end never computes
+  `has_root`, `format_available`, and `error`. The report carries `tools`,
+  `diagnostics`, `files`, `limits` and `unknowns`; cancellation is represented
+  by `state: "cancelled"`, not a separate field. Front end never computes
   findings.
+- `DoctorFixView`: `state`, `attempt`, `file`, `reviewed`, `error`, `plan`
+  (unified diff) and `validation`. Its states are `none`, `pending`, `ready`,
+  `validating`, `validated`, `validation_failed`, `applying`, `applied`,
+  `stale`, `failed` and `validation_unavailable`.
 - Entering Doctor requests a run automatically; a `Check now` control re-runs;
   `Cancel` is enabled only while running. The run is bounded and read-only.
 
@@ -475,11 +479,11 @@ in M9: their fixes are text suggestions only. `nixd`/`nil` never get a fix path.
 | `output_truncated` | output exceeded cap; no parse |
 | `budget_exhausted` | total budget stopped the run; remaining file/tool pairs are skipped and the run is partial |
 | `format_error` | nixfmt failed; no candidate |
-| `validation_unavailable` | reserved for M9.5; not emitted by M9.1–M9.4 |
+| `validation_unavailable` | emitted by M9.5 when the format candidate cannot be validated |
 
 A stale `DoctorFinished` is silently discarded by the attempt counter; there is
-no `stale_result` GUI state in M9.1–M9.4. `validation_unavailable` is reserved
-for M9.5 and is not emitted by this read-only increment.
+no `stale_result` GUI state in M9.1–M9.4. `validation_unavailable` belongs to
+M9.5 and is emitted only by the format-fix state.
 
 Per-tool `tool`/`run`/`version` rows are always present, even when absent or
 failed. Diagnostics show tool, code, severity, message, file, line/column and
@@ -558,7 +562,7 @@ needed):
 | M9.2 | statix errfmt parser with `<stdin>` remap, deadnix JSON-lines parser, nixfmt preview; run state/aggregation | Scripted fixtures: clean, findings, exit 1 findings, `<stdin>` remap to real absolute path, bad output, timeout, cancel, truncation, unsupported/JSON-absent (deadnix panic), budget exhaustion, unreadable file; report state/partial/unknowns; no real tool required |
 | M9.3 | App `Step::Doctor`, attempt/stale-result/cancel, root eligibility/capability; adapter `Session::doctor` | App tests: no root, FlakeNixos → `system_root_not_supported` with zero diagnostics/processes, stale attempt dropped, cancel, layout change invalidates; adapter bounded run test; contract test |
 | M9.4 | Doctor GUI (read-only) + i18n + `check-doctor.js`; `STATE_VERSION=7` | Front-end check covers all stable states including `system_root_not_supported`; no edit/apply controls; contract passes; full gate |
-| M9.5 (required, separate review) | nixfmt candidate → Diff → validation → confirm → `EditEngine::commit`, editable user roots only | Stale-hash, Diff, validation, explicit confirmation, backup/snapshot and no-tool-write tests; negative tests for `statix fix`/`deadnix --edit`; system root never offers format apply; M9 is not complete before this passes |
+| M9.5 (required, final slice) | nixfmt candidate → Diff → validation → confirm → `EditEngine::commit`, editable user roots only; `STATE_VERSION=8`, `DoctorFixView` | Stale-hash, Diff, validation, explicit confirmation, backup/snapshot and no-tool-write tests; negative tests for `statix fix`/`deadnix --edit`; system root never offers format apply; M9 is not complete before this passes |
 
 Each slice must leave the app functional when every tool is absent. M9.1–M9.4
 must not make a new write path; M9.5 is the only write slice and reuses the

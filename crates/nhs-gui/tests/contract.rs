@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nhs_app::{App, Event, Step};
 use nhs_core::EnvView;
-use nhs_gui::bridge::{event_from_json, state_of, NoticeView, STATE_VERSION};
+use nhs_gui::bridge::{event_from_json, state_of, DoctorFixView, NoticeView, STATE_VERSION};
 use nhs_gui::service::Service;
 use serde_json::{json, Value};
 
@@ -93,6 +93,7 @@ fn state_has_a_version_and_no_capabilities_yet() -> Result<(), Box<dyn Error>> {
     assert_eq!(field(&["flake"]), Value::Null);
     assert_eq!(field(&["doctor", "state"]), json!("idle"));
     assert_eq!(field(&["doctor", "report"]), Value::Null);
+    assert_eq!(field(&["doctor_fix"]), Value::Null);
     assert_eq!(field(&["notices"]), json!([]));
     assert_eq!(field(&["busy"]), Value::Null);
     assert_eq!(field(&["apply", "state"]), json!("idle"));
@@ -126,6 +127,25 @@ fn known_events_parse_and_unknown_ones_do_not() -> Result<(), Box<dyn Error>> {
     assert!(matches!(
         event_from_json(&json!({ "kind": "step", "step": "doctor" })),
         Ok(Event::StepRequested(Step::Doctor))
+    ));
+    let hash = "0".repeat(64);
+    assert!(matches!(
+        event_from_json(
+            &json!({ "kind": "doctor_format", "path": "/home/tester/.config/home-manager/home.nix", "hash": hash })
+        ),
+        Ok(Event::DoctorFixRequested { .. })
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "doctor_fix_reviewed" })),
+        Ok(Event::DoctorFixReviewed)
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "doctor_fix_validate" })),
+        Ok(Event::DoctorFixValidationRequested)
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "doctor_fix_apply" })),
+        Ok(Event::DoctorFixApplyRequested)
     ));
     assert!(event_from_json(&json!({ "kind": "nope" })).is_err());
     assert!(event_from_json(&json!({})).is_err());
@@ -200,6 +220,9 @@ fn doctor_is_a_background_job_with_a_stable_view() -> Result<(), Box<dyn Error>>
 fn apply_is_not_advertised_as_cancellable() {
     assert!(nhs_gui::service::job_is_cancellable("validation"));
     assert!(nhs_gui::service::job_is_cancellable("doctor"));
+    assert!(nhs_gui::service::job_is_cancellable("doctor_fix_build"));
+    assert!(nhs_gui::service::job_is_cancellable("doctor_fix_validate"));
+    assert!(!nhs_gui::service::job_is_cancellable("doctor_fix_apply"));
     assert!(
         !nhs_gui::service::job_is_cancellable("apply"),
         "apply does not read the token, so it must not claim to be cancellable"
@@ -587,5 +610,24 @@ fn an_invalid_inventory_blocks_add_remove_and_plan() -> Result<(), Box<dyn Error
         config.join("modules/nhs-packages.nix").exists(),
         "a refusal must not touch or delete the sidecar"
     );
+    Ok(())
+}
+
+#[test]
+fn doctor_fix_view_serializes_its_state_and_attempt() -> Result<(), Box<dyn Error>> {
+    let view = DoctorFixView {
+        state: "validated",
+        attempt: 7,
+        file: Some("/home/tester/.config/home-manager/home.nix".to_string()),
+        reviewed: true,
+        error: None,
+        plan: None,
+        validation: None,
+    };
+    let value = serde_json::to_value(view)?;
+    assert_eq!(value.get("state"), Some(&json!("validated")));
+    assert_eq!(value.get("attempt"), Some(&json!(7)));
+    assert_eq!(value.get("reviewed"), Some(&json!(true)));
+    assert!(value.get("file").and_then(Value::as_str).is_some());
     Ok(())
 }

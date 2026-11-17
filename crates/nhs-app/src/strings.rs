@@ -76,3 +76,7 @@ pub const BUILD_RUNNING: &str = "Building the plan in a scratch copy…";
 
 /// Name of the application, used in window titles and headings.
 pub const APP_NAME: &str = "Nix Home Studio";
+
+pub const DOCTOR_FIX_UNAVAILABLE: &str =
+    "Formatting is available only for a changed preview from the current Doctor report, with \
+     `nixfmt` found and an editable user configuration root.";

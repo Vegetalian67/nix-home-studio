@@ -17,15 +17,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nhs_app::{
-    conflict_notices, strings, App, ApplyResult, ApplyState, DoctorResult, DoctorStatus, Event,
-    Intent, InventoryState, LogStream, NoticeCode, PackageHit, PlanState, RefusalCode, ReviewState,
-    SnapshotSummary, Step, MAX_LOG_LINES,
+    conflict_notices, strings, App, ApplyResult, ApplyState, DoctorFixState, DoctorResult,
+    DoctorStatus, Event, Intent, InventoryState, LogStream, NoticeCode, PackageHit, PlanState,
+    RefusalCode, ReviewState, SnapshotSummary, Step, MAX_LOG_LINES,
 };
 use nhs_core::catalog::{Catalog, Filters, FORMAT_VERSION};
 use nhs_core::classify::{Diagnosis, ErrorKind};
 use nhs_core::discovery::{Discovery, GenerationLink, GenerationState, Layout};
 use nhs_core::doctor::{
-    DoctorLimits, DoctorReport, DoctorState, ToolAvailability, ToolId, ToolReport, ToolRunState,
+    DoctorLimits, DoctorReport, DoctorState, FormatPreview, ToolAvailability, ToolId, ToolReport,
+    ToolRunState,
 };
 use nhs_core::edit::{ChangeKind, FileChange, Plan};
 use nhs_core::validation::ValidationReport;
@@ -2270,6 +2271,26 @@ fn doctor_report(state: DoctorState, all_absent: bool) -> DoctorReport {
     }
 }
 
+fn doctor_report_with_preview() -> DoctorReport {
+    let mut report = doctor_report(DoctorState::Complete, false);
+    let file = PathBuf::from("/home/tester/.config/home-manager/home.nix");
+    for tool in &mut report.tools {
+        if tool.id == ToolId::Nixfmt {
+            tool.availability = ToolAvailability::Found {
+                path: PathBuf::from("/bin/nixfmt"),
+                version: nhs_core::doctor::VersionState::Unknown,
+            };
+        }
+    }
+    report.previews.push(FormatPreview {
+        file: file.clone(),
+        changed: true,
+        expected_sha256: Sha256::of_bytes(b"{ }"),
+        diff: "--- old\n+++ new\n".to_string(),
+    });
+    report
+}
+
 #[test]
 fn doctor_requests_are_attempted_and_stale_results_are_ignored() {
     let mut app = App::new();
@@ -2342,4 +2363,211 @@ fn a_layout_change_invalidates_a_doctor_report() {
     assert_eq!(app.doctor_status(), DoctorStatus::Idle);
     assert!(app.doctor().is_none());
     assert!(!app.doctor_available());
+}
+
+#[test]
+fn doctor_fix_requires_review_validation_and_explicit_apply() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::DoctorRequested);
+    app.handle(Event::DoctorFinished {
+        attempt: app.doctor_attempt(),
+        result: DoctorResult::Report(Box::new(doctor_report_with_preview())),
+    });
+    let file = PathBuf::from("/home/tester/.config/home-manager/home.nix");
+    let hash = Sha256::of_bytes(b"{ }");
+    let response = app.handle(Event::DoctorFixRequested {
+        path: file.clone(),
+        expected_sha256: hash,
+    });
+    let fix_attempt = app.doctor_fix().attempt;
+    assert!(matches!(
+        response.intents.first(),
+        Some(Intent::BuildDoctorFix { attempt, .. }) if *attempt == fix_attempt
+    ));
+    assert_eq!(app.doctor_fix().state, DoctorFixState::Pending);
+
+    app.handle(Event::DoctorFixBuilt {
+        attempt: fix_attempt,
+        plan: Plan::default(),
+    });
+    assert_eq!(app.doctor_fix().state, DoctorFixState::Ready);
+
+    let refused = app.handle(Event::DoctorFixValidationRequested);
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::DoctorFixNotReviewed)
+    );
+    app.handle(Event::DoctorFixReviewed);
+    let refused = app.handle(Event::DoctorFixApplyRequested);
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::DoctorFixNotValidated),
+        "apply before validation must be refused"
+    );
+    let validated = app.handle(Event::DoctorFixValidationRequested);
+    assert!(matches!(
+        validated.intents.first(),
+        Some(Intent::ValidateDoctorFix { attempt }) if *attempt == fix_attempt
+    ));
+    app.handle(Event::DoctorFixValidated {
+        attempt: fix_attempt,
+        report: validation(true),
+    });
+    assert_eq!(app.doctor_fix().state, DoctorFixState::Validated);
+
+    let apply = app.handle(Event::DoctorFixApplyRequested);
+    assert!(matches!(
+        apply.intents.first(),
+        Some(Intent::ApplyDoctorFix { attempt }) if *attempt == fix_attempt
+    ));
+    app.handle(Event::DoctorFixApplied {
+        attempt: fix_attempt,
+        result: ApplyResult::Applied {
+            snapshot_id: "snap-format".to_string(),
+            written: vec![file],
+            inventory: None,
+        },
+    });
+    assert_eq!(app.doctor_fix().state, DoctorFixState::Applied);
+    assert!(
+        app.doctor().is_none(),
+        "the preview must be stale after apply"
+    );
+}
+
+#[test]
+fn doctor_fix_rejects_a_stale_preview_and_a_failed_validation() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::DoctorRequested);
+    app.handle(Event::DoctorFinished {
+        attempt: app.doctor_attempt(),
+        result: DoctorResult::Report(Box::new(doctor_report_with_preview())),
+    });
+    let file = PathBuf::from("/home/tester/.config/home-manager/home.nix");
+    let refused = app.handle(Event::DoctorFixRequested {
+        path: file,
+        expected_sha256: Sha256::of_bytes(b"changed"),
+    });
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::DoctorFixUnavailable)
+    );
+
+    app.handle(Event::DoctorFixFailed {
+        attempt: app.doctor_fix().attempt,
+        code: "stale_candidate".to_string(),
+        detail: "changed".to_string(),
+    });
+    assert_eq!(app.doctor_fix().state, DoctorFixState::Stale);
+}
+
+#[test]
+fn doctor_fix_failed_validation_blocks_apply() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::DoctorRequested);
+    app.handle(Event::DoctorFinished {
+        attempt: app.doctor_attempt(),
+        result: DoctorResult::Report(Box::new(doctor_report_with_preview())),
+    });
+    let file = PathBuf::from("/home/tester/.config/home-manager/home.nix");
+    app.handle(Event::DoctorFixRequested {
+        path: file,
+        expected_sha256: Sha256::of_bytes(b"{ }"),
+    });
+    app.handle(Event::DoctorFixBuilt {
+        attempt: app.doctor_fix().attempt,
+        plan: Plan::default(),
+    });
+    app.handle(Event::DoctorFixReviewed);
+    app.handle(Event::DoctorFixValidationRequested);
+    app.handle(Event::DoctorFixValidated {
+        attempt: app.doctor_fix().attempt,
+        report: validation(false),
+    });
+    assert_eq!(app.doctor_fix().state, DoctorFixState::ValidationFailed);
+    let refused = app.handle(Event::DoctorFixApplyRequested);
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::DoctorFixNotValidated)
+    );
+}
+
+#[test]
+fn doctor_fix_validation_unavailable_keeps_preview_and_blocks_apply() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::DoctorRequested);
+    app.handle(Event::DoctorFinished {
+        attempt: app.doctor_attempt(),
+        result: DoctorResult::Report(Box::new(doctor_report_with_preview())),
+    });
+    let file = PathBuf::from("/home/tester/.config/home-manager/home.nix");
+    app.handle(Event::DoctorFixRequested {
+        path: file,
+        expected_sha256: Sha256::of_bytes(b"{ }"),
+    });
+    app.handle(Event::DoctorFixBuilt {
+        attempt: app.doctor_fix().attempt,
+        plan: Plan::default(),
+    });
+    app.handle(Event::DoctorFixReviewed);
+    app.handle(Event::DoctorFixValidationRequested);
+    app.handle(Event::DoctorFixFailed {
+        attempt: app.doctor_fix().attempt,
+        code: "validation_unavailable".to_string(),
+        detail: "no build for this layout".to_string(),
+    });
+    assert_eq!(
+        app.doctor_fix().state,
+        DoctorFixState::ValidationUnavailable
+    );
+    assert!(app.doctor().is_some(), "the preview must remain visible");
+    let refused = app.handle(Event::DoctorFixApplyRequested);
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::DoctorFixNotValidated)
+    );
+}
+
+#[test]
+fn doctor_rerun_clears_the_format_fix_and_review() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::DoctorRequested);
+    app.handle(Event::DoctorFinished {
+        attempt: app.doctor_attempt(),
+        result: DoctorResult::Report(Box::new(doctor_report_with_preview())),
+    });
+    let file = PathBuf::from("/home/tester/.config/home-manager/home.nix");
+    app.handle(Event::DoctorFixRequested {
+        path: file,
+        expected_sha256: Sha256::of_bytes(b"{ }"),
+    });
+    app.handle(Event::DoctorFixBuilt {
+        attempt: app.doctor_fix().attempt,
+        plan: Plan::default(),
+    });
+    app.handle(Event::DoctorFixReviewed);
+    app.handle(Event::DoctorFixValidationRequested);
+    app.handle(Event::DoctorFixValidated {
+        attempt: app.doctor_fix().attempt,
+        report: validation(true),
+    });
+    assert_eq!(app.doctor_fix().state, DoctorFixState::Validated);
+
+    let response = app.handle(Event::DoctorRequested);
+    assert!(matches!(
+        response.intents.first(),
+        Some(Intent::LoadDoctor { .. })
+    ));
+    assert_eq!(app.doctor_fix().state, DoctorFixState::None);
+    assert!(!app.doctor_fix().reviewed);
+    let refused = app.handle(Event::DoctorFixApplyRequested);
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.code),
+        Some(RefusalCode::DoctorFixNotValidated)
+    );
 }
