@@ -8,12 +8,12 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const STATE_VERSION = 6;
+const STATE_VERSION = 7;
 
 // What this build of the window can draw. The backend advertises every capability
 // it implements (catalog, plan, validate, apply); a screen is only reachable once
 // its rendering exists, so the two facts are kept apart on purpose.
-const RENDERED = new Set(["discover", "catalog", "plan", "validation", "confirm", "log", "history", "flake"]);
+const RENDERED = new Set(["discover", "catalog", "plan", "validation", "confirm", "log", "history", "flake", "doctor"]);
 
 const STEPS = [
   { id: "discover", key: "nav_discover", capability: null },
@@ -24,6 +24,7 @@ const STEPS = [
   { id: "log", key: "nav_log", capability: "apply" },
   { id: "history", key: "nav_history", capability: "catalog" },
   { id: "flake", key: "nav_flake", capability: "flake" },
+  { id: "doctor", key: "nav_doctor", capability: "doctor" },
 ];
 
 let last = null;
@@ -213,7 +214,14 @@ function nav(state) {
     // A missing flake capability means this layout has no flake root, not that
     // the screen is unimplemented. Say the true reason.
     if (!implemented) {
-      button.title = step.id === "flake" ? t("flake_unavailable") : t("nav_locked");
+      button.title =
+        step.id === "flake"
+          ? t("flake_unavailable")
+          : step.id === "doctor"
+            ? state.discovery && state.discovery.kind === "flake-nixos"
+              ? t("doctor_unavailable_system")
+              : t("doctor_unavailable")
+            : t("nav_locked");
     }
     else if (!rendered) button.title = t("nav_not_rendered");
     if (state.step === step.id) button.setAttribute("aria-current", "step");
@@ -222,6 +230,7 @@ function nav(state) {
       // lists, otherwise a restart shows "Loading…" forever.
       if (step.id === "history") dispatch({ kind: "history" });
       else if (step.id === "flake") dispatch({ kind: "flake" });
+      else if (step.id === "doctor") dispatch({ kind: "doctor" });
       else dispatch({ kind: "step", step: step.id });
     });
     nav.append(button);
@@ -248,6 +257,7 @@ function render(state) {
     desired: state.desired || [],
     notices: state.notices || [],
     flake: state.flake || null,
+    doctor: state.doctor || null,
   };
 
   const previous = captureFocus();
@@ -354,6 +364,23 @@ function render(state) {
       "cancel-apply",
     );
     actions.append(apply, cancel);
+  } else if (state.step === "doctor") {
+    const available = Boolean(state.capabilities && state.capabilities.doctor);
+    actions.append(
+      focusKey(
+        el("button", {
+          className: "action",
+          type: "button",
+          textContent: t("doctor_check"),
+          disabled: !available,
+          onclick: () => dispatch({ kind: "doctor" }),
+        }),
+        "doctor-check",
+      ),
+    );
+    if (!available) {
+      actions.append(el("span", { className: "muted", textContent: t("doctor_unavailable") }));
+    }
   } else if (state.step === "log") {
     actions.append(
       focusKey(
@@ -443,6 +470,9 @@ function renderContent(state, panel) {
       return;
     case "flake":
       renderFlake(state, panel);
+      return;
+    case "doctor":
+      renderDoctor(state, panel);
       return;
     default:
       renderDiscover(state, panel);
@@ -1025,6 +1055,189 @@ function flakeUnknowns(flake) {
     seen.add(key);
     return true;
   });
+}
+
+function doctorAvailability(availability) {
+  if (!availability || availability.state === "absent") return t("doctor_tool_absent");
+  if (availability.state === "unreadable") {
+    return t("doctor_tool_unreadable", { detail: availability.detail || "" });
+  }
+  if (availability.state === "found") {
+    return t("doctor_tool_found", { path: availability.path || "?" });
+  }
+  return t("doctor_unknown_value");
+}
+
+function doctorVersion(version) {
+  if (!version || version === "unknown") return t("doctor_version_unknown");
+  if (version.known !== undefined) return t("doctor_version_known", { version: version.known });
+  if (version.unsupported !== undefined) {
+    return t("doctor_version_unsupported", { detail: version.unsupported });
+  }
+  return t("doctor_unknown_value");
+}
+
+function doctorRun(run) {
+  if (!run) return t("doctor_run_not_run");
+  switch (run.state) {
+    case "not-run": return t("doctor_run_not_run");
+    case "clean": return t("doctor_run_clean");
+    case "findings": return t("doctor_run_findings");
+    case "skipped": return t("doctor_run_skipped", { code: run.code || "skipped" });
+    case "tool-error": return t("doctor_run_error", { code: run.code || "tool_error" });
+    case "cancelled": return t("doctor_run_cancelled");
+    case "timed-out": return t("doctor_run_timed_out");
+    case "unsupported-output": return t("doctor_run_unsupported");
+    default: return t("doctor_unknown_value");
+  }
+}
+
+function doctorFile(file) {
+  if (!file || !file.state) return "";
+  const state = file.state.state;
+  if (state === "checked") return null;
+  if (state === "skipped") {
+    return t("doctor_file_skip", {
+      path: file.path,
+      code: file.state.code || "skipped",
+      detail: file.state.detail || "",
+    });
+  }
+  if (state === "unreadable") {
+    return t("doctor_file_unreadable", { path: file.path, detail: file.state.detail || "" });
+  }
+  return t("doctor_unknown_value");
+}
+
+function doctorNoToolRan(report) {
+  const runnable = (report.tools || []).filter((tool) =>
+    tool.id === "nixfmt" || tool.id === "statix" || tool.id === "deadnix",
+  );
+  if (runnable.length === 0) return true;
+  return runnable.every(
+    (tool) =>
+      (tool.availability && tool.availability.state === "absent") ||
+      (tool.run && tool.run.state === "not-run"),
+  );
+}
+
+function renderDoctor(state, panel) {
+  panel.append(el("h2", { textContent: t("doctor_heading") }));
+  const doctor = state.doctor;
+  const status = doctor ? doctor.state : "idle";
+  panel.append(
+    el("p", {
+      className: "muted",
+      textContent: translated(`doctor_state_${status}`, status),
+    }),
+  );
+  if (!state.capabilities || !state.capabilities.doctor) {
+    panel.append(el("p", { className: "muted", textContent: t("doctor_unavailable") }));
+    return;
+  }
+  if (doctor && doctor.error) {
+    panel.append(el("p", { className: "path", textContent: doctor.error }));
+  }
+  const report = doctor && doctor.report;
+  if (!report) {
+    panel.append(el("p", { className: "muted", textContent: t("doctor_no_report") }));
+    return;
+  }
+  panel.append(el("p", { className: "path", textContent: t("doctor_root", { root: report.root }) }));
+
+  panel.append(el("h3", { textContent: t("doctor_tools") }));
+  const tools = el("ul", { className: "paths" });
+  for (const tool of report.tools || []) {
+    tools.append(
+      el("li", {
+        textContent: t("doctor_tool_line", {
+          name: tool.id,
+          availability: doctorAvailability(tool.availability),
+          version: doctorVersion(tool.availability && tool.availability.version),
+          run: doctorRun(tool.run),
+        }),
+      }),
+    );
+  }
+  panel.append(tools);
+
+  const skipped = (report.files || []).map(doctorFile).filter((line) => line !== null);
+  if (skipped.length > 0) {
+    panel.append(el("h3", { textContent: t("doctor_files") }));
+    const list = el("ul", { className: "paths" });
+    for (const line of skipped) list.append(el("li", { className: "path", textContent: line }));
+    panel.append(list);
+  }
+
+  panel.append(el("h3", { textContent: t("doctor_diagnostics") }));
+  if (!report.diagnostics || report.diagnostics.length === 0) {
+    panel.append(
+      el("p", {
+        className: "muted",
+        textContent: doctorNoToolRan(report) ? t("doctor_no_tool_ran") : t("doctor_no_diagnostics"),
+      }),
+    );
+  } else {
+    const diagnostics = el("ul", { className: "paths" });
+    for (const diagnostic of report.diagnostics) {
+      const location = diagnostic.line
+        ? `${diagnostic.file}:${diagnostic.line}${diagnostic.column ? `:${diagnostic.column}` : ""}`
+        : diagnostic.file;
+      diagnostics.append(
+        el("li", {
+          textContent: t("doctor_diagnostic_line", {
+            tool: diagnostic.tool,
+            severity: diagnostic.severity,
+            code: diagnostic.code,
+            location,
+            message: diagnostic.message,
+          }),
+        }),
+      );
+    }
+    panel.append(diagnostics);
+  }
+
+  if (report.previews && report.previews.length > 0) {
+    panel.append(el("h3", { textContent: t("doctor_previews") }));
+    for (const preview of report.previews) {
+      panel.append(
+        el("p", {
+          className: "muted",
+          textContent: t("doctor_preview_line", {
+            file: preview.file,
+            changed: preview.changed ? t("doctor_preview_changed") : t("doctor_preview_unchanged"),
+          }),
+        }),
+      );
+      if (preview.changed && preview.diff) {
+        panel.append(el("pre", { className: "path", textContent: preview.diff }));
+      }
+    }
+  }
+
+  if (report.unknowns && report.unknowns.length > 0) {
+    panel.append(el("h3", { textContent: t("doctor_unknowns") }));
+    const unknowns = el("ul", { className: "notices" });
+    for (const unknown of report.unknowns) {
+      unknowns.append(el("li", { textContent: t("doctor_unknown_line", { code: unknown.code, detail: unknown.detail }) }));
+    }
+    panel.append(unknowns);
+  }
+  if (report.limits) {
+    panel.append(
+      el("p", {
+        className: "muted",
+        textContent: t("doctor_limits", {
+          files: report.limits.max_files,
+          file_bytes: report.limits.max_file_bytes,
+          total_bytes: report.limits.max_total_bytes,
+          tool_ms: report.limits.per_tool_timeout_ms,
+          budget_ms: report.limits.total_budget_ms,
+        }),
+      }),
+    );
+  }
 }
 
 function renderFlake(state, panel) {

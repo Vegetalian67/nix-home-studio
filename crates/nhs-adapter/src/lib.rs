@@ -15,11 +15,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use nhs_app::{
-    ApplyResult, Event, GenerationCrossCheck, GenerationSummary, PackageHit, PlanFailureKind,
-    SnapshotSummary,
+    ApplyResult, DoctorResult, Event, GenerationCrossCheck, GenerationSummary, PackageHit,
+    PlanFailureKind, SnapshotSummary,
 };
 use nhs_core::catalog::{self, Catalog, Filters, HostPlatform};
 use nhs_core::discovery::{detect, GenerationState};
+use nhs_core::doctor::{self, DoctorLimits};
 use nhs_core::edit::{snapshot::SnapshotStore, EditEngine};
 use nhs_core::flake::{self, FileInput, FileState};
 use nhs_core::flow::{self, Prepared, Selection};
@@ -98,6 +99,31 @@ impl Session {
     #[must_use]
     pub fn discover(&self) -> Event {
         Event::Discovered(detect(&RealFs, &self.env))
+    }
+
+    /// Run one bounded, read-only Doctor pass.
+    ///
+    /// Root eligibility is decided here from the same discovery the rest of the
+    /// adapter uses: `FlakeNixos`/profile/unknown layouts return an explicit
+    /// unavailable result without reading a Doctor file or starting a process.
+    #[must_use]
+    pub fn doctor(&self, attempt: u64, root: &Path) -> Event {
+        // The app has already applied the root boundary and passes only a user
+        // root. Do not re-detect here: that could read a system root.
+        self.reset_cancel();
+        let runner = RealRunner::new(&self.env);
+        let report = doctor::run(
+            &RealFs,
+            &self.env,
+            &runner,
+            root,
+            &DoctorLimits::default(),
+            &self.cancel,
+        );
+        Event::DoctorFinished {
+            attempt,
+            result: DoctorResult::Report(Box::new(report)),
+        }
     }
 
     /// Read the sidecar's managed block, read-only.

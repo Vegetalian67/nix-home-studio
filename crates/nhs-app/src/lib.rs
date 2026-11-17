@@ -28,6 +28,7 @@ use std::path::PathBuf;
 
 use nhs_core::catalog::{Catalog, Filters};
 use nhs_core::discovery::{Discovery, Layout};
+use nhs_core::doctor::{self, DoctorReport, DoctorRoot, DoctorState};
 use nhs_core::edit::Plan;
 use nhs_core::flake::FlakeSnapshot;
 use nhs_core::validation::ValidationReport;
@@ -47,6 +48,61 @@ pub enum Step {
     BuildLog,
     History,
     Flake,
+    Doctor,
+}
+
+/// What the Doctor page is showing. This is the GUI-level state, distinct from
+/// the report's own `DoctorState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorStatus {
+    Idle,
+    Running,
+    Complete,
+    Partial,
+    Cancelled,
+    Failed,
+    NoConfigRoot,
+    SystemRootNotSupported,
+    ToolsAbsent,
+    ToolError,
+    BadOutput,
+    UnsupportedOutput,
+    OutputTruncated,
+    BudgetExhausted,
+    FormatError,
+}
+
+impl DoctorStatus {
+    #[must_use]
+    pub fn state_code(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::NoConfigRoot => "no_config_root",
+            Self::SystemRootNotSupported => "system_root_not_supported",
+            Self::ToolsAbsent => "tools_absent",
+            Self::ToolError => "tool_error",
+            Self::BadOutput => "bad_output",
+            Self::UnsupportedOutput => "unsupported_output",
+            Self::OutputTruncated => "output_truncated",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::FormatError => "format_error",
+        }
+    }
+}
+
+/// The result of one Doctor request. `Report` is the normal path; the other
+/// variants are explicit boundary/error outcomes with no report body.
+#[derive(Debug, Clone)]
+pub enum DoctorResult {
+    Report(Box<DoctorReport>),
+    NoConfigRoot,
+    SystemRootNotSupported,
+    Failed { code: String, detail: String },
 }
 
 /// Why an action was refused.
@@ -158,6 +214,9 @@ pub enum Intent {
     LoadHistory,
     /// Read the two root flake files and parse them statically.
     LoadFlake { attempt: u64 },
+    /// Run one bounded, read-only Doctor pass over the already-approved user
+    /// root. The adapter never re-detects or scans a system root.
+    LoadDoctor { attempt: u64, root: PathBuf },
 }
 
 /// What came back from the state machine.
@@ -508,6 +567,10 @@ pub struct App {
     history: Option<HistoryView>,
     flake: Option<FlakeSnapshot>,
     flake_attempt: u64,
+    doctor: Option<DoctorReport>,
+    doctor_status: DoctorStatus,
+    doctor_attempt: u64,
+    doctor_error: Option<String>,
 }
 
 impl Default for App {
@@ -544,6 +607,10 @@ impl App {
             history: None,
             flake: None,
             flake_attempt: 0,
+            doctor: None,
+            doctor_status: DoctorStatus::Idle,
+            doctor_attempt: 0,
+            doctor_error: None,
         }
     }
 
@@ -721,6 +788,38 @@ impl App {
         })
     }
 
+    #[must_use]
+    pub fn doctor(&self) -> Option<&DoctorReport> {
+        self.doctor.as_ref()
+    }
+
+    #[must_use]
+    pub fn doctor_status(&self) -> DoctorStatus {
+        self.doctor_status
+    }
+
+    #[must_use]
+    pub fn doctor_error(&self) -> Option<&str> {
+        self.doctor_error.as_deref()
+    }
+
+    #[must_use]
+    pub fn doctor_attempt(&self) -> u64 {
+        self.doctor_attempt
+    }
+
+    /// Doctor is available only for editable user roots, never for a system
+    /// (`FlakeNixos`) root.
+    #[must_use]
+    pub fn doctor_available(&self) -> bool {
+        self.discovery.as_ref().is_some_and(|found| {
+            matches!(
+                found.layout,
+                Layout::FlakeHome { .. } | Layout::ClassicHome { .. }
+            )
+        })
+    }
+
     /// Activation is not part of this version. There is no intent for it either.
     #[must_use]
     pub fn switch_available(&self) -> bool {
@@ -842,6 +941,10 @@ impl App {
                     self.additions.clear();
                     self.removals.clear();
                     self.inventory_class = InventoryClass::Unknown;
+                    self.doctor = None;
+                    self.doctor_status = DoctorStatus::Idle;
+                    self.doctor_error = None;
+                    self.doctor_attempt = self.doctor_attempt.saturating_add(1);
                     self.invalidate_selection();
                 }
                 // The layout is known now, so the next fact is what its sidecar
@@ -901,6 +1004,10 @@ impl App {
                 // configuration this run can no longer vouch for.
                 self.inventory = InventoryState::Unknown;
                 self.inventory_class = InventoryClass::Unknown;
+                self.doctor = None;
+                self.doctor_status = DoctorStatus::Idle;
+                self.doctor_error = None;
+                self.doctor_attempt = self.doctor_attempt.saturating_add(1);
                 // The layout is unreadable, so a plan, validation or
                 // confirmation built before the failure cannot be trusted.
                 // The explicit sets stay: they are the user's edits, not a
@@ -1262,7 +1369,73 @@ impl App {
                 self.step = Step::History;
                 Response::none()
             }
+            Event::DoctorRequested => {
+                self.step = Step::Doctor;
+                self.doctor_attempt = self.doctor_attempt.saturating_add(1);
+                let attempt = self.doctor_attempt;
+                self.doctor = None;
+                self.doctor_error = None;
+                match self
+                    .discovery
+                    .as_ref()
+                    .map(|found| doctor::root_for_layout(&found.layout))
+                {
+                    Some(DoctorRoot::User(root)) => {
+                        self.doctor_status = DoctorStatus::Running;
+                        Response::intent(Intent::LoadDoctor { attempt, root })
+                    }
+                    Some(DoctorRoot::SystemRootNotSupported) => {
+                        self.doctor_status = DoctorStatus::SystemRootNotSupported;
+                        Response::none()
+                    }
+                    Some(DoctorRoot::NoConfigRoot) | None => {
+                        self.doctor_status = DoctorStatus::NoConfigRoot;
+                        Response::none()
+                    }
+                }
+            }
+            Event::DoctorFinished { attempt, result } => {
+                if attempt != self.doctor_attempt {
+                    return Response::none();
+                }
+                self.step = Step::Doctor;
+                self.doctor = None;
+                self.doctor_error = None;
+                match result {
+                    DoctorResult::Report(report) => {
+                        let status = match report.state {
+                            DoctorState::Complete if report.all_runnable_absent() => {
+                                DoctorStatus::ToolsAbsent
+                            }
+                            DoctorState::Complete => DoctorStatus::Complete,
+                            DoctorState::Partial => doctor_partial_status(&report),
+                            DoctorState::Cancelled => DoctorStatus::Cancelled,
+                            DoctorState::Failed => DoctorStatus::Failed,
+                        };
+                        self.doctor_status = status;
+                        self.doctor = Some(*report);
+                    }
+                    DoctorResult::NoConfigRoot => {
+                        self.doctor_status = DoctorStatus::NoConfigRoot;
+                    }
+                    DoctorResult::SystemRootNotSupported => {
+                        self.doctor_status = DoctorStatus::SystemRootNotSupported;
+                    }
+                    DoctorResult::Failed { code, detail } => {
+                        self.doctor_status = DoctorStatus::Failed;
+                        self.doctor_error = Some(if detail.is_empty() {
+                            code
+                        } else {
+                            format!("{code}: {detail}")
+                        });
+                    }
+                }
+                Response::none()
+            }
             Event::StepRequested(step) => {
+                if step == Step::Doctor {
+                    return self.handle(Event::DoctorRequested);
+                }
                 if step == Step::Confirm {
                     // Navigation must not be a way around the review gate.
                     return self.handle(Event::ConfirmationRequested);
@@ -1351,6 +1524,41 @@ struct LayoutIdentity {
     host: Option<String>,
     user: Option<String>,
     profile_dir: Option<PathBuf>,
+}
+
+fn doctor_partial_status(report: &DoctorReport) -> DoctorStatus {
+    if report
+        .files
+        .iter()
+        .any(|file| matches!(file.state, nhs_core::doctor::FileCheckState::Skipped { ref code, .. } if code == "budget_exhausted"))
+    {
+        return DoctorStatus::BudgetExhausted;
+    }
+    if report
+        .unknowns
+        .iter()
+        .any(|unknown| unknown.code == "output_truncated")
+    {
+        return DoctorStatus::OutputTruncated;
+    }
+    if report.tools.iter().any(|tool| {
+        matches!(
+            tool.run,
+            nhs_core::doctor::ToolRunState::UnsupportedOutput { .. }
+        )
+    }) {
+        return DoctorStatus::UnsupportedOutput;
+    }
+    for tool in &report.tools {
+        if let nhs_core::doctor::ToolRunState::ToolError { code, .. } = &tool.run {
+            return match code.as_str() {
+                "format_error" => DoctorStatus::FormatError,
+                "bad_output" => DoctorStatus::BadOutput,
+                _ => DoctorStatus::ToolError,
+            };
+        }
+    }
+    DoctorStatus::Partial
 }
 
 fn layout_identity(layout: &Layout) -> LayoutIdentity {
@@ -1447,6 +1655,11 @@ pub enum Event {
     FlakeLoaded {
         attempt: u64,
         snapshot: Option<Box<FlakeSnapshot>>,
+    },
+    DoctorRequested,
+    DoctorFinished {
+        attempt: u64,
+        result: DoctorResult,
     },
     HistoryLoaded {
         generations: Vec<GenerationSummary>,

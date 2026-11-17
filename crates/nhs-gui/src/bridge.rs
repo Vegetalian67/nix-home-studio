@@ -9,6 +9,7 @@ use nhs_app::{
     App, ApplyState, Event, GenerationCrossCheck, InventoryState, LogStream, Notice, PlanState,
     ReviewState, Step,
 };
+use nhs_core::doctor::DoctorReport;
 use nhs_core::flake::FlakeSnapshot;
 use nhs_core::module::Inventory;
 use serde::Serialize;
@@ -16,7 +17,7 @@ use serde_json::Value;
 
 /// Bumped whenever the shape below changes incompatibly. The front end refuses to
 /// render a version it does not know instead of showing half a state.
-pub const STATE_VERSION: u32 = 6;
+pub const STATE_VERSION: u32 = 7;
 
 pub const APP_NAME: &str = "Nix Home Studio";
 pub const APP_IDENTIFIER: &str = "dev.local.nhs.studio";
@@ -59,6 +60,18 @@ pub struct UiState {
     pub history: Option<HistoryView>,
     /// Static M8 flake facts; `None` when this layout has no flake root.
     pub flake: Option<FlakeSnapshot>,
+    /// Read-only M9 Doctor state and report.
+    pub doctor: Option<DoctorView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorView {
+    /// Stable GUI state code from the design.
+    pub state: &'static str,
+    pub attempt: u64,
+    pub has_root: bool,
+    pub error: Option<String>,
+    pub report: Option<DoctorReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,7 +236,7 @@ pub struct CancelAck {
 
 /// The kinds of background job. Kept as a list so the i18n check can derive the
 /// `action_*` keys the UI needs for `busy` errors.
-pub const JOB_KINDS: [&str; 2] = ["validation", "apply"];
+pub const JOB_KINDS: [&str; 3] = ["validation", "apply", "doctor"];
 
 #[derive(Debug, Serialize)]
 pub struct AppInfo {
@@ -293,6 +306,7 @@ pub struct Capabilities {
     pub validate: bool,
     pub apply: bool,
     pub flake: bool,
+    pub doctor: bool,
 }
 
 /// A failure the UI can show as-is. Never a bare string: the code is stable, the
@@ -429,6 +443,7 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
         "cancel" => Ok(Event::ConfirmationCancelled),
         "history" => Ok(Event::HistoryRequested),
         "flake" => Ok(Event::FlakeRequested),
+        "doctor" => Ok(Event::DoctorRequested),
         "step" => {
             let step = match value.get("step").and_then(Value::as_str) {
                 Some("discover") => Step::Discover,
@@ -439,6 +454,7 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
                 Some("log") => Step::BuildLog,
                 Some("history") => Step::History,
                 Some("flake") => Step::Flake,
+                Some("doctor") => Step::Doctor,
                 other => {
                     return Err(BridgeError::bad_event(format!("Unknown step {other:?}.")));
                 }
@@ -482,6 +498,7 @@ pub fn state_of(app: &App) -> UiState {
             validate: true,
             apply: true,
             flake: app.flake_available(),
+            doctor: app.doctor_available(),
         },
         additions: app.additions().to_vec(),
         removals: app.removals().to_vec(),
@@ -500,6 +517,13 @@ pub fn state_of(app: &App) -> UiState {
         log: log_view(app),
         history: history_view(app),
         flake: app.flake().cloned(),
+        doctor: Some(DoctorView {
+            state: app.doctor_status().state_code(),
+            attempt: app.doctor_attempt(),
+            has_root: app.doctor_available(),
+            error: app.doctor_error().map(str::to_string),
+            report: app.doctor().cloned(),
+        }),
     }
 }
 
@@ -779,5 +803,6 @@ pub fn step_name(step: Step) -> &'static str {
         Step::BuildLog => "log",
         Step::History => "history",
         Step::Flake => "flake",
+        Step::Doctor => "doctor",
     }
 }

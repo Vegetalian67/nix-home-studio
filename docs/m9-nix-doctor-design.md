@@ -113,6 +113,9 @@ pub enum ToolRunState {
 }
 
 pub enum FileCheckState {
+    /// Read and eligible for tool runs; this is not a diagnosis result yet.
+    /// M9.5 may add per-tool/per-preview state and must not treat this as
+    /// "tool checked and clean".
     Checked { bytes: u64 },
     Skipped { code: String, detail: String },
     Unreadable { detail: String },
@@ -282,8 +285,11 @@ it silently and does not write it. A test asserts the exact argv contains that
 
 - File inventory: only regular `.nix` files at or below the resolved user
   configuration root. Skip `.git`, `.direnv`, `result`, `node_modules`, `target`
-  and symlinks that resolve outside the root. Bound to 128 files, 2 MiB per
-  file, 16 MiB total.
+  and symlinks that resolve outside the root. Bound to 128 *candidate .nix
+  paths* (including skipped, oversized and unreadable ones), 2 MiB per file,
+  16 MiB total. Once the candidate bound is reached, the walk stops and emits
+  one aggregate `file_limit` unknown for the unscanned tail; the report keeps
+  at most `max_files` file reports (+ O(1)), never one entry per tail file.
 - One run per file per tool; the report records skipped files with a stable
   reason instead of silently dropping them.
 - `cwd`: canonical user configuration root. For `statix`, `--config <resolved root>`
@@ -444,9 +450,11 @@ in M9: their fixes are text suggestions only. `nixd`/`nil` never get a fix path.
   short “NixOS system diagnosis needs its own safety review” reason, zero
   diagnostics, zero processes and no report body. It is not a clean result.
 - `STATE_VERSION` becomes `7`; `UiState.doctor: Option<DoctorView>`.
-- `DoctorView` fields: stable `state` code, `report` (or null), `tools`,
-  `diagnostics`, `limits`, `attempt`, `cancelled`, `has_root`, and a short
-  `reason` code. Front end never computes findings.
+- `DoctorView` fields: stable `state` code, `report` (or null), `attempt`,
+  `has_root`, and `error`. The report carries `tools`, `diagnostics`, `files`,
+  `limits` and `unknowns`; cancellation is represented by
+  `state: "cancelled"`, not a separate field. Front end never computes
+  findings.
 - Entering Doctor requests a run automatically; a `Check now` control re-runs;
   `Cancel` is enabled only while running. The run is bounded and read-only.
 
@@ -465,10 +473,13 @@ in M9: their fixes are text suggestions only. `nixd`/`nil` never get a fix path.
 | `bad_output` | structured output was unreadable; no diagnostics invented |
 | `unsupported_output` | tool built without the needed format support |
 | `output_truncated` | output exceeded cap; no parse |
-| `stale_result` | a newer attempt superseded this one |
 | `budget_exhausted` | total budget stopped the run; remaining file/tool pairs are skipped and the run is partial |
 | `format_error` | nixfmt failed; no candidate |
-| `validation_unavailable` | format preview exists but this layout cannot validate an apply |
+| `validation_unavailable` | reserved for M9.5; not emitted by M9.1–M9.4 |
+
+A stale `DoctorFinished` is silently discarded by the attempt counter; there is
+no `stale_result` GUI state in M9.1–M9.4. `validation_unavailable` is reserved
+for M9.5 and is not emitted by this read-only increment.
 
 Per-tool `tool`/`run`/`version` rows are always present, even when absent or
 failed. Diagnostics show tool, code, severity, message, file, line/column and
@@ -481,8 +492,8 @@ failed. Diagnostics show tool, code, severity, message, file, line/column and
   format error.
 - `check-doctor.js` covers: no root, system-root-unsupported, tools absent,
   running, complete, partial, cancel, tool error, bad JSON/unsupported output,
-  stale result, no edit/apply controls in M9.1, and the M9.5 diff/confirm
-  controls only when that slice is enabled.
+  stale-attempt dropping (no GUI state), no edit/apply controls in M9.1, and the
+  M9.5 diff/confirm controls only when that slice is enabled.
 - Contract test covers `STATE_VERSION` bump, `Step::Doctor`, `doctor` event
   parsing, capability and serialization.
 - Real-desktop acceptance is separate; DOM/headless checks are not called
@@ -502,7 +513,7 @@ failed. Diagnostics show tool, code, severity, message, file, line/column and
 | Non-zero exit | `tool_exit` | Exit code + retained stderr; no guessed diagnostics |
 | File unreadable | `file_unreadable` | File skipped; partial; no file result invented |
 | Output cap exceeded | `output_truncated` | No parse; explicit partial |
-| File count/byte limit | `file_limit` | Refuse the run before spawning; no partial claim |
+| Candidate/file limit | `file_limit` | Stop the inventory at `max_files` candidates; emit one aggregate unknown for the unscanned tail; run state is `partial`, never clean. |
 | Total budget exhausted | `budget_exhausted` | Remaining file/tool pairs marked skipped; run is `partial`; completed evidence retained |
 | User cancel | `cancelled` | Stop process group; current evidence kept; not complete |
 | Formatting failure | `format_error` | No candidate; no write |

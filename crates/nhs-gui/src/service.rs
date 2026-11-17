@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nhs_adapter::Session;
-use nhs_app::{App, ApplyResult, Event, Intent};
+use nhs_app::{App, ApplyResult, DoctorResult, Event, Intent};
 use nhs_core::proc::Stream;
 
 use crate::bridge::{state_of, BridgeError, BusyInfo, CancelAck, UiState};
@@ -168,6 +168,14 @@ impl Service {
                 Intent::LoadFlake { attempt } => {
                     response = core.app.handle(self.inner.session.flake(attempt));
                 }
+                Intent::LoadDoctor { attempt, root } => {
+                    self.inner.session.reset_cancel();
+                    job = Some((
+                        core.register("doctor", 0, attempt),
+                        Intent::LoadDoctor { attempt, root },
+                    ));
+                    break;
+                }
                 Intent::Validate { revision, attempt } => {
                     // Reset before the slot becomes visible: a cancel that arrives
                     // right after the job is registered must not be cleared by it.
@@ -274,6 +282,7 @@ impl Inner {
                 self.session.validate(revision, attempt, &mut sink)
             }
             Intent::Apply { revision } => self.session.apply(revision),
+            Intent::LoadDoctor { attempt, root } => self.session.doctor(attempt, &root),
             _ => Event::Progress("the worker was handed an intent it cannot run".to_string()),
         }
     }
@@ -321,6 +330,15 @@ impl Inner {
                         revision: running.revision,
                         result: ApplyResult::Failed {
                             message: "the background writer could not start; nothing was written"
+                                .to_string(),
+                        },
+                    });
+                } else if running.kind == "doctor" {
+                    core.app.handle(Event::DoctorFinished {
+                        attempt: running.attempt,
+                        result: DoctorResult::Failed {
+                            code: "worker_start_failed".to_string(),
+                            detail: "the background worker could not start; no tool ran"
                                 .to_string(),
                         },
                     });

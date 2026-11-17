@@ -89,7 +89,10 @@ fn state_has_a_version_and_no_capabilities_yet() -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(field(&["switch", "available"]), json!(false));
     assert_eq!(field(&["capabilities", "flake"]), json!(false));
+    assert_eq!(field(&["capabilities", "doctor"]), json!(false));
     assert_eq!(field(&["flake"]), Value::Null);
+    assert_eq!(field(&["doctor", "state"]), json!("idle"));
+    assert_eq!(field(&["doctor", "report"]), Value::Null);
     assert_eq!(field(&["notices"]), json!([]));
     assert_eq!(field(&["busy"]), Value::Null);
     assert_eq!(field(&["apply", "state"]), json!("idle"));
@@ -115,6 +118,14 @@ fn known_events_parse_and_unknown_ones_do_not() -> Result<(), Box<dyn Error>> {
     assert!(matches!(
         event_from_json(&json!({ "kind": "step", "step": "flake" })),
         Ok(Event::StepRequested(Step::Flake))
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "doctor" })),
+        Ok(Event::DoctorRequested)
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "step", "step": "doctor" })),
+        Ok(Event::StepRequested(Step::Doctor))
     ));
     assert!(event_from_json(&json!({ "kind": "nope" })).is_err());
     assert!(event_from_json(&json!({})).is_err());
@@ -170,8 +181,25 @@ fn out_of_order_actions_do_nothing() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn doctor_is_a_background_job_with_a_stable_view() -> Result<(), Box<dyn Error>> {
+    let (_dir, service, _state) = scratch()?;
+    service.dispatch(Event::DiscoverRequested)?;
+    let state = service.dispatch(Event::DoctorRequested)?;
+    assert_eq!(state.step, "doctor");
+    assert!(state.capabilities.doctor);
+    assert!(state.doctor.is_some());
+    assert_eq!(
+        state.busy.as_ref().map(|busy| busy.kind),
+        Some("doctor"),
+        "Doctor must run on the worker, not block dispatch"
+    );
+    Ok(())
+}
+
+#[test]
 fn apply_is_not_advertised_as_cancellable() {
     assert!(nhs_gui::service::job_is_cancellable("validation"));
+    assert!(nhs_gui::service::job_is_cancellable("doctor"));
     assert!(
         !nhs_gui::service::job_is_cancellable("apply"),
         "apply does not read the token, so it must not claim to be cancellable"

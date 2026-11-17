@@ -17,13 +17,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nhs_app::{
-    conflict_notices, strings, App, ApplyResult, ApplyState, Event, Intent, InventoryState,
-    LogStream, NoticeCode, PackageHit, PlanState, RefusalCode, ReviewState, SnapshotSummary, Step,
-    MAX_LOG_LINES,
+    conflict_notices, strings, App, ApplyResult, ApplyState, DoctorResult, DoctorStatus, Event,
+    Intent, InventoryState, LogStream, NoticeCode, PackageHit, PlanState, RefusalCode, ReviewState,
+    SnapshotSummary, Step, MAX_LOG_LINES,
 };
 use nhs_core::catalog::{Catalog, Filters, FORMAT_VERSION};
 use nhs_core::classify::{Diagnosis, ErrorKind};
 use nhs_core::discovery::{Discovery, GenerationLink, GenerationState, Layout};
+use nhs_core::doctor::{
+    DoctorLimits, DoctorReport, DoctorState, ToolAvailability, ToolId, ToolReport, ToolRunState,
+};
 use nhs_core::edit::{ChangeKind, FileChange, Plan};
 use nhs_core::validation::ValidationReport;
 use nhs_core::Sha256;
@@ -2234,4 +2237,109 @@ fn flake_requests_are_attempted_and_stale_results_are_ignored() {
     });
     assert!(app.flake().is_some());
     assert!(app.flake_available());
+}
+
+fn doctor_report(state: DoctorState, all_absent: bool) -> DoctorReport {
+    DoctorReport {
+        format_version: 1,
+        root: PathBuf::from("/home/tester/.config/home-manager"),
+        generated_unix_secs: 1,
+        state,
+        tools: ToolId::ALL
+            .into_iter()
+            .map(|id| ToolReport {
+                id,
+                availability: if all_absent || !id.is_runnable() {
+                    ToolAvailability::Absent
+                } else {
+                    ToolAvailability::Found {
+                        path: PathBuf::from(format!("/bin/{}", id.name())),
+                        version: nhs_core::doctor::VersionState::Unknown,
+                    }
+                },
+                run: ToolRunState::NotRun,
+                command: None,
+                elapsed_ms: 0,
+            })
+            .collect(),
+        files: Vec::new(),
+        diagnostics: Vec::new(),
+        previews: Vec::new(),
+        limits: DoctorLimits::default(),
+        unknowns: Vec::new(),
+    }
+}
+
+#[test]
+fn doctor_requests_are_attempted_and_stale_results_are_ignored() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    let response = app.handle(Event::DoctorRequested);
+    assert_eq!(
+        response.intents,
+        vec![Intent::LoadDoctor {
+            attempt: 1,
+            root: PathBuf::from("/home/tester/.config/home-manager"),
+        }],
+        "Doctor asks the adapter for one bounded run"
+    );
+    assert_eq!(app.step(), Step::Doctor);
+    assert_eq!(app.doctor_status(), DoctorStatus::Running);
+
+    app.handle(Event::DoctorFinished {
+        attempt: 2,
+        result: DoctorResult::Failed {
+            code: "stale".to_string(),
+            detail: "old".to_string(),
+        },
+    });
+    assert_eq!(app.doctor_status(), DoctorStatus::Running);
+
+    app.handle(Event::DoctorFinished {
+        attempt: 1,
+        result: DoctorResult::Report(Box::new(doctor_report(DoctorState::Complete, true))),
+    });
+    assert_eq!(app.doctor_status(), DoctorStatus::ToolsAbsent);
+    assert!(app.doctor().is_some());
+
+    let response = app.handle(Event::StepRequested(Step::Doctor));
+    assert!(matches!(
+        response.intents.first(),
+        Some(Intent::LoadDoctor { .. })
+    ));
+}
+
+#[test]
+fn doctor_root_boundary_rejects_system_and_missing_roots_without_an_intent() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(nixos()));
+    let response = app.handle(Event::DoctorRequested);
+    assert!(response.intents.is_empty());
+    assert_eq!(app.doctor_status(), DoctorStatus::SystemRootNotSupported);
+    assert!(!app.doctor_available());
+    assert_eq!(app.step(), Step::Doctor);
+
+    let mut app = App::new();
+    app.handle(Event::Discovered(profile_only()));
+    let response = app.handle(Event::DoctorRequested);
+    assert!(response.intents.is_empty());
+    assert_eq!(app.doctor_status(), DoctorStatus::NoConfigRoot);
+    assert!(!app.doctor_available());
+}
+
+#[test]
+fn a_layout_change_invalidates_a_doctor_report() {
+    let mut app = App::new();
+    app.handle(Event::Discovered(classic_home()));
+    app.handle(Event::DoctorRequested);
+    app.handle(Event::DoctorFinished {
+        attempt: 1,
+        result: DoctorResult::Report(Box::new(doctor_report(DoctorState::Complete, false))),
+    });
+    assert_eq!(app.doctor_status(), DoctorStatus::Complete);
+
+    app.handle(Event::Discovered(nixos()));
+    assert_eq!(app.doctor_status(), DoctorStatus::Idle);
+    assert!(app.doctor().is_none());
+    assert!(!app.doctor_available());
 }

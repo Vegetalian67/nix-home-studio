@@ -117,9 +117,15 @@ fn a_forbidden_program_cannot_be_expressed() {
     );
     assert_eq!(
         Program::ALL.len(),
-        2,
-        "the allowlist has exactly two programs"
+        5,
+        "the allowlist has exactly five programs"
     );
+    assert_eq!(Program::from_name("nixfmt"), Some(Program::Nixfmt));
+    assert_eq!(Program::from_name("statix"), Some(Program::Statix));
+    assert_eq!(Program::from_name("deadnix"), Some(Program::Deadnix));
+    for forbidden in ["nixd", "nil", "statix fix", "deadnix --edit"] {
+        assert_eq!(Program::from_name(forbidden), None);
+    }
 }
 
 /// A run happens in the directory it was given, with the arguments it was given.
@@ -176,6 +182,22 @@ fn a_missing_program_is_reported() {
         Err(RunError::NotFound { program }) => assert_eq!(program, Program::Nix),
         other => panic!("expected NotFound, got {other:?}"),
     }
+}
+
+/// Bytes supplied on stdin are delivered and the child can read them; the
+/// runner still passes no shell string and closes the pipe.
+#[test]
+fn stdin_bytes_are_delivered_without_a_shell() {
+    let harness = Harness::new();
+    harness.install("nix", "read line; printf 'got=%s' \"$line\"");
+    let work = harness.workdir();
+    let spec = CommandSpec::new(Program::Nix, &work)
+        .with_stdin(b"from-stdin\n".to_vec())
+        .with_timeout(Duration::from_secs(10));
+
+    let outcome = run(&harness, &spec).expect("run");
+    assert!(outcome.success(), "{outcome:?}");
+    assert_eq!(outcome.stdout, "got=from-stdin");
 }
 
 /// Output must reach the caller while the process is still running — a build log

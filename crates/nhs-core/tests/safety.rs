@@ -204,8 +204,9 @@ fn the_engine_is_the_only_path_to_a_write() {
 #[test]
 fn core_has_no_gui_dependency_or_printing_or_sudo() {
     let sources = support::core_sources();
-    // `proc.rs` legitimately *attaches* stdin to /dev/null so a child can never
-    // read the terminal; what must not exist is code that reads stdin itself.
+    // `proc.rs` attaches stdin to /dev/null unless a caller supplies explicit
+    // bounded bytes (Doctor's nixfmt/statix stdin mode). What must not exist is
+    // code that reads the terminal itself or inherits stdin.
     for needle in [
         "println!",
         "eprintln!",
@@ -223,7 +224,8 @@ fn core_has_no_gui_dependency_or_printing_or_sudo() {
         );
     }
 
-    // A child must never inherit the terminal.
+    // A child must never inherit the terminal. Null is still the default; the
+    // only alternative is an explicit, bounded pipe fed by the module.
     let proc_source = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
@@ -231,8 +233,12 @@ fn core_has_no_gui_dependency_or_printing_or_sudo() {
     )
     .expect("read proc.rs");
     assert!(
-        proc_source.contains(".stdin(Stdio::null())"),
-        "gate G3: a spawned process must have its stdin attached to /dev/null"
+        proc_source.contains("Stdio::null()") && proc_source.contains(".stdin(if has_stdin"),
+        "gate G3: stdin must default to /dev/null and only use an explicit bounded pipe"
+    );
+    assert!(
+        !proc_source.contains("Stdio::inherit()"),
+        "gate G3: a spawned process must never inherit stdin"
     );
 
     let manifest =
@@ -244,5 +250,22 @@ fn core_has_no_gui_dependency_or_printing_or_sudo() {
             !manifest.contains(crate_name),
             "core must not depend on GUI crate {crate_name}"
         );
+    }
+}
+
+#[test]
+fn doctor_never_constructs_fix_or_edit_arguments() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = [
+        std::fs::read_to_string(root.join("doctor.rs")).expect("read doctor.rs"),
+        std::fs::read_to_string(root.join("proc.rs")).expect("read proc.rs"),
+    ];
+    for source in sources {
+        for forbidden in ["\"fix\"", "\"--edit\"", "\"-e\""] {
+            assert!(
+                !source.contains(forbidden),
+                "a Doctor/proc code path must not construct {forbidden}"
+            );
+        }
     }
 }

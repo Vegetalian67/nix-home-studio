@@ -222,15 +222,24 @@ fn nixos_rebuild_is_detected_but_never_executable() {
     assert!(outcome.contains("display only"), "{outcome}");
 
     // Shape check: `nixos-rebuild` is detected for display, and there is no way
-    // to execute it — the only programs `proc` can run are `nix` and
-    // `home-manager` (M4 allowlist; gate G3 lives in `tests/safety.rs`).
+    // to execute it. M9 adds exactly the three Doctor tools; gate G3 lives in
+    // `tests/safety.rs`.
     use nhs_core::Program;
     assert_eq!(
         Program::from_name("nixos-rebuild"),
         None,
         "nixos-rebuild must not be executable (D2)"
     );
-    assert_eq!(Program::ALL.len(), 2);
+    assert_eq!(Program::ALL.len(), 5);
+    for name in ["nixfmt", "statix", "deadnix"] {
+        assert!(
+            Program::from_name(name).is_some(),
+            "{name} must be runnable"
+        );
+    }
+    for name in ["nixd", "nil"] {
+        assert_eq!(Program::from_name(name), None, "{name} must stay out");
+    }
 }
 
 // ---------------------------------------------------------------------------

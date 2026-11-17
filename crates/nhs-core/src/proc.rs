@@ -19,7 +19,7 @@
 //! `Runner` exists so tests (and later the GUI) can substitute a scripted one.
 
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,11 +46,23 @@ pub enum Program {
     Nix,
     /// The `home-manager` CLI, used for classic (non-flake) builds.
     HomeManager,
+    /// The Nix formatter, read-only stdin/stdout use only.
+    Nixfmt,
+    /// The Nix linter, `check` mode only.
+    Statix,
+    /// The dead-code scanner, read-only JSON mode only.
+    Deadnix,
 }
 
 impl Program {
     /// Every program the allowlist contains.
-    pub const ALL: [Self; 2] = [Self::Nix, Self::HomeManager];
+    pub const ALL: [Self; 5] = [
+        Self::Nix,
+        Self::HomeManager,
+        Self::Nixfmt,
+        Self::Statix,
+        Self::Deadnix,
+    ];
 
     /// The file name to resolve on `PATH`.
     #[must_use]
@@ -58,6 +70,9 @@ impl Program {
         match self {
             Self::Nix => "nix",
             Self::HomeManager => "home-manager",
+            Self::Nixfmt => "nixfmt",
+            Self::Statix => "statix",
+            Self::Deadnix => "deadnix",
         }
     }
 
@@ -101,6 +116,11 @@ pub struct CommandSpec {
     pub timeout: Duration,
     /// Grace period between `SIGTERM` and `SIGKILL` when stopping the group.
     pub kill_grace: Duration,
+    /// Bytes written to the child's stdin before it is closed.
+    ///
+    /// `None` keeps today's null stdin. Only Doctor's stdin-based tools set
+    /// this; the bytes are never interpreted as a shell command.
+    pub stdin: Option<Vec<u8>>,
     /// Retain at most this many bytes of each stream in [`Outcome`].
     ///
     /// `None` keeps everything, which is what the diagnostic path wants: the
@@ -124,6 +144,7 @@ impl CommandSpec {
             cwd: cwd.into(),
             timeout: Duration::from_secs(300),
             kill_grace: Duration::from_secs(2),
+            stdin: None,
             max_capture_bytes: None,
         }
     }
@@ -164,6 +185,13 @@ impl CommandSpec {
     #[must_use]
     pub fn with_max_capture(mut self, bytes: u64) -> Self {
         self.max_capture_bytes = Some(bytes);
+        self
+    }
+
+    /// Supply bytes for stdin. The pipe is closed after the write.
+    #[must_use]
+    pub fn with_stdin(mut self, bytes: Vec<u8>) -> Self {
+        self.stdin = Some(bytes);
         self
     }
 
@@ -246,6 +274,8 @@ pub enum RunError {
     Spawn { program: Program, source: io::Error },
     /// Waiting for the process failed.
     Wait { program: Program, source: io::Error },
+    /// Writing the requested stdin failed.
+    Stdin { program: Program, source: io::Error },
 }
 
 impl std::fmt::Display for RunError {
@@ -263,6 +293,9 @@ impl std::fmt::Display for RunError {
             Self::Spawn { program, source } => write!(f, "could not start `{program}`: {source}"),
             Self::Wait { program, source } => {
                 write!(f, "could not wait for `{program}` to finish: {source}")
+            }
+            Self::Stdin { program, source } => {
+                write!(f, "could not write stdin for `{program}`: {source}")
             }
         }
     }
@@ -320,11 +353,16 @@ impl Runner for RealRunner<'_> {
         sink: &mut dyn FnMut(Stream, &str),
     ) -> Result<Outcome, RunError> {
         let executable = self.resolve(spec.program)?;
+        let has_stdin = spec.stdin.is_some();
         let mut command = Command::new(&executable);
         command
             .args(&spec.args)
             .current_dir(&spec.cwd)
-            .stdin(Stdio::null())
+            .stdin(if has_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Its own process group, so cancelling reaches the builders `nix` starts.
@@ -336,6 +374,12 @@ impl Runner for RealRunner<'_> {
             source,
         })?;
         let pid = child.id();
+        let stdin_writer = spec.stdin.as_ref().and_then(|bytes| {
+            child.stdin.take().map(|mut pipe| {
+                let bytes = bytes.clone();
+                thread::spawn(move || pipe.write_all(&bytes))
+            })
+        });
         let (sender, receiver) = mpsc::channel::<(Stream, String)>();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -371,6 +415,18 @@ impl Runner for RealRunner<'_> {
                 while let Ok((stream, line)) = receiver.try_recv() {
                     sink(stream, &line);
                     out.push(stream, &line);
+                }
+                let stdin_error = stdin_writer.and_then(|handle| match handle.join() {
+                    Ok(Ok(())) | Err(_) => None,
+                    Ok(Err(source)) => Some(source),
+                });
+                if let Some(source) = stdin_error {
+                    if !cancelled && !timed_out {
+                        return Err(RunError::Stdin {
+                            program: spec.program,
+                            source,
+                        });
+                    }
                 }
                 return Ok(Outcome {
                     status,
@@ -494,8 +550,13 @@ mod tests {
 
     #[test]
     fn the_allowlist_is_closed() {
-        assert_eq!(Program::ALL.len(), 2);
+        assert_eq!(Program::ALL.len(), 5);
         assert_eq!(Program::from_name("nix"), Some(Program::Nix));
+        assert_eq!(Program::from_name("nixfmt"), Some(Program::Nixfmt));
+        assert_eq!(Program::from_name("statix"), Some(Program::Statix));
+        assert_eq!(Program::from_name("deadnix"), Some(Program::Deadnix));
+        assert_eq!(Program::from_name("nixd"), None);
+        assert_eq!(Program::from_name("nil"), None);
         assert_eq!(
             Program::from_name("home-manager"),
             Some(Program::HomeManager)

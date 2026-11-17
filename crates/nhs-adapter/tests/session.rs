@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use nhs_adapter::Session;
 use nhs_app::{
-    App, ApplyResult, ApplyState, Event, GenerationCrossCheck, Intent, PlanFailureKind,
-    RefusalCode, Step,
+    App, ApplyResult, ApplyState, DoctorResult, Event, GenerationCrossCheck, Intent,
+    PlanFailureKind, RefusalCode, Step,
 };
 use nhs_core::catalog::Filters;
 use nhs_core::proc::{CancelToken, CommandSpec, Outcome, Program, RunError, Runner, Stream};
@@ -910,5 +910,30 @@ fn flake_symlink_outside_the_root_is_refused() {
             );
         }
         other => panic!("expected a refused FlakeLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn doctor_runs_read_only_for_a_user_root_and_does_not_need_tools() {
+    let fixture = Fixture::classic();
+    let session = session_with_fake(&fixture);
+    match session.doctor(4, &fixture.config()) {
+        Event::DoctorFinished {
+            attempt: 4,
+            result: DoctorResult::Report(report),
+        } => {
+            assert_eq!(
+                report.root,
+                fixture.config(),
+                "Doctor must use the detected user root"
+            );
+            assert!(
+                report.all_runnable_absent(),
+                "the fake PATH has no diagnostic tools"
+            );
+            assert!(report.diagnostics.is_empty());
+            assert!(!report.files.is_empty(), "home.nix must be inventoried");
+        }
+        other => panic!("expected a Doctor report, got {other:?}"),
     }
 }

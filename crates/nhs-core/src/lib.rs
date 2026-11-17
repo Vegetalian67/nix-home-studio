@@ -36,6 +36,7 @@
 pub mod catalog;
 pub mod classify;
 pub mod discovery;
+pub mod doctor;
 pub mod donated;
 pub mod edit;
 pub mod env;
