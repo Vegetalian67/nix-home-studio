@@ -63,12 +63,22 @@ source scan that `fix`/`--edit` argv is never constructed.
 - No real `nixfmt`, `statix`, `deadnix`, `nixd` or `nil` is installed on this
   host. Every tool interaction above is a scripted fake; positive real-tool
   output and real `statix`/`deadnix` JSON behaviour are **unverified**.
-- No real WebKitGTK/desktop interaction with the Doctor page or the M9.5
-  format flow was run. `check-doctor.js` is a DOM-level check and must not be
-  reported as real-machine acceptance.
-- No real user configuration was read for format apply or modified. No
-  `home-manager switch`, activation, rollback, GC, installation or privileged
-  command was run.
+- **Real WebKitGTK desktop check (2026-11-17, fixture HOME, fake tools).** The
+  built `nhs-gui` was launched on the real Wayland desktop with
+  `HOME=/var/tmp/nhs-m9-desktop/home` and a fake `nixfmt`/`statix`/`deadnix`/
+  `home-manager` on `PATH`. Through AT-SPI the Doctor page rendered the five
+  tool rows (`nixfmt`/`statix`/`deadnix` found at the fixture paths with
+  `version unknown`; `nixd`/`nil` not found, not run), the file preview, the
+  `Format file` control, the review checkbox, `Validate formatting` and then
+  `Apply formatting`. Applying wrote only the fixture `home.nix`
+  (`24.05` → `24.11`), recorded a backup and an `applied` snapshot under the
+  fixture state directory, and left the real user HOME and Nix configuration
+  untouched. This is a **fixture/fake-tool** desktop check, not a real-tool or
+  real-configuration acceptance.
+- `check-doctor.js` remains a DOM-level check and must not be reported as
+  real-machine acceptance.
+- No `home-manager switch`, activation, rollback, GC, installation or
+  privileged command was run.
 - Version probes are intentionally unimplemented: `nixfmt`'s version flag is
   unverified upstream, and `nixd`/`nil` must never be executed.
 
