@@ -137,7 +137,7 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | **B — Nix Development** | `nix develop`、`nix shell`、`nix-direnv`、`direnv`、devenv；项目级开发环境 | 未实现 | 独立设计 + 进程白名单扩展评审 |
 | **C — Nix System** | NixOS 配置发现、系统 flake、系统 generation、nix-darwin；系统激活需独立安全模型 | 仅只读概念，未实现 | 独立安全设计（高权限），短期不做 |
 | **D — Nix Store** | store 占用分析、`nix store verify`、`optimise`、GC、Cachix、binary cache 诊断 | 未实现 | GC 等破坏性操作需独立确认与保护设计 |
-| **E — Nix Doctor** | nixfmt、statix、deadnix、nixd / nil、配置诊断、build 错误解释 | 未实现（M9） | 独立诊断服务，不混入 GUI 或 Home Manager Core |
+| **E — Nix Doctor** | nixfmt、statix、deadnix、nixd / nil、配置诊断、build 错误解释 | **已实现（M9，2026-11-17）**；build 错误解释仍由既有 validation `Diagnosis` 提供 | 独立诊断服务，不混入 GUI 或 Home Manager Core |
 
 Domain A 优先做成熟；B–E 不得提前动工。
 
@@ -181,7 +181,7 @@ Domain A 优先做成熟；B–E 不得提前动工。
 | M6.6 | 交互与可访问性 | 键盘、焦点、AT-SPI、HiDPI | 审计 + 修复已完成；剩余验证项见 §3 |
 | M7 (hm) | Home Manager 完整体验 | 日常配置管理 | **实现完成、只读真机收尾通过（2026-11-16）**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；WP7 经真机发现并修复 4 个缺陷；写路径真机未验证，见 `docs/m7-real-host-closeout.md` |
 | M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | **实现完成、只读验证通过（2026-11-17）**：core AST/lock 解析、adapter 有界只读、Flake 六区块页面、`STATE_VERSION=6`；真机 WebKitGTK 用 fixture HOME 验证，本机无真实 flake 根时 Flake 入口禁用并说明原因。未做求值/网络/store/写路径，见 `docs/m8-flake-foundation.md` |
-| M9 | Nix Doctor | 代码诊断与质量检查 | 已定义，未开始 |
+| M9 | Nix Doctor | 代码诊断与质量检查 | **实现完成、fixture 验证通过（2026-11-17）**：有界只读诊断（nixfmt/statix/deadnix）、PATH-only 的 nixd/nil 评估、用户根边界、`STATE_VERSION=8`、M9.5 的 nixfmt 预览→Diff→校验→确认→单一写入路径。本机无真实工具与真实桌面验收，见 `docs/m9-nix-doctor.md` |
 | M10 | Machine Profile | 机器环境档案（数据模型优先） | 已定义，未开始 |
 | M11 | Migration | 跨设备、跨发行版迁移分析与计划 | 已定义，未开始 |
 | M12 | Lock & Export | 配置锁定、导出与复现 | 已定义，未开始 |

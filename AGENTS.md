@@ -6,8 +6,9 @@ Build a beginner-friendly Linux desktop application that unifies useful workflow
 ## Current assignment: product phase — follow `docs/product-roadmap.md`
 
 The upstream audit is finished (`docs/upstream-audit.md`) and the application is
-implemented through `M7-gens` (the generations/rollback stage closed on
-2026-11-08). Do not re-run the audit.
+implemented through `M9` (Nix Doctor closed 2026-11-17; `M8` read-only flake
+foundation and `M7-gens` generations/rollback are also closed). Do not re-run
+the audit.
 
 The authoritative route is **`docs/product-roadmap.md`** (effective 2026-11-08):
 `M6.6` interaction/accessibility (closed out 2026-11-09: skip link and
@@ -68,10 +69,10 @@ CARGO_TARGET_DIR=/var/tmp/nhs-gui-target cargo run  --manifest-path crates/nhs-g
 E2E 隔离脚本：`scripts/test-e2e-isolation.sh`、`scripts/e2e-home-manager.sh`。
 它们只在隔离环境跑，**不等于真机验收**。
 
-## Current state (2026-11-10)
+## Current state (2026-11-17)
 
-- 0.1.0 技术预览。产品路线以 `docs/product-roadmap.md` 为准；`M7 (hm)` 的工作进度以
-  `docs/m7-hm-task-cards.md` 为准。
+- 0.1.0 技术预览。产品路线以 `docs/product-roadmap.md` 为准；`M9` 的验收记录见
+  `docs/m9-nix-doctor.md`（真实工具与真实桌面验收尚未完成）。
 - 进行中的改动以 `git status` 为准，不要根据本文缓存判断工作区；不要 revert 进行中的内容。
 
 ## Audit checklist (completed — historical reference only)
