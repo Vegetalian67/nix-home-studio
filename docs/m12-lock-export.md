@@ -1,11 +1,12 @@
 # M12 Lock & Export — L2 acceptance record
 
-Status: **M12 L2 ACCEPTED — L3 NOT RUN**
-Date: 2026-11-22
+Status: **M12 L2 ACCEPTED — L3 PARTIAL (real-host export, no snapshot corpus)**
+Date: 2026-11-22 (L2); 2026-12-05 (partial L3 addendum)
 Baseline HEAD: `01722d3`
 Design: `/home/ysz/orca/projects/project-reviews/NHS-M12-DESIGN.md`
 SHA-256 `27af297368ddddd5740273fca9d915d71365e1ec8b64ae80f82f3332e8d82a7c`
-Evidence level: **L2 only**; no real machine, real Nix/Home Manager, or desktop.
+Evidence level: **L2 plus a partial L3 read-only export**; full L3 (real
+snapshot corpus, GUI/import, desktop) not run.
 
 ## Commands
 
@@ -45,17 +46,34 @@ All commands were run one at a time, no parallel cargo/check-all.
 
 ## Decision
 
-All A1–A15 pass for L2. **M12 L2 ACCEPTED. L3 NOT RUN.**
+All A1–A15 pass for L2. **M12 L2 ACCEPTED. L3 PARTIAL.**
 
 Scope limits: fixture profiles/snapshots and a fixture CLI, no real machine, no
 real Nix/Home Manager, no real desktop, no GUI/import, no restore. The read-only
 export is stdout-only.
 
+## Real-machine status (partial L3)
+
+On 2026-12-05, after the batch commit `8490234`, the built `nhs` binary ran
+`nhs export --json` on the real CachyOS host: exit 0, 2425-byte export,
+`no_snapshots` (0 records), redaction report 7 included / 2 excluded / 1
+cleared (`host.user`), digest computed and verified by the CLI's internal
+strict decode. Details and sanitization boundary are in
+`docs/m10-m12-l3-read-only.md`.
+
+This covers real-machine export of a real profile with no snapshot history. It
+does not cover a real snapshot corpus, import/restore, the real desktop, or a
+second machine.
+
 ## Explicitly not verified (L3)
 
-- Real machine export/import; real flake/lock corpus; real Nix/Home Manager.
+- Real snapshot history/corpus; the run used `no_snapshots`.
+- Import/restore; restore remains refused by design and needs a separate safety
+  review.
+- Real flake/lock corpus; the host has no flake root.
 - Real desktop rendering; GUI export/import.
-- Restore implementation; file manifests; activation.
 - Any switch, rebuild, rollback, GC, or user-config write.
 
-No commit/push/tag; no pre-existing change was reset, reverted, or cleaned.
+The 2026-11-22 acceptance pass made no commit/push/tag; the batch was committed
+as `8490234` on 2026-12-05. No pre-existing change was reset, reverted, or
+cleaned.

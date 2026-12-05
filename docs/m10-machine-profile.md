@@ -1,10 +1,10 @@
 # M10 Machine Profile — L2 acceptance record
 
-Status: **M10 L2 ACCEPTED — L3 NOT RUN**
+Status: **M10 L2 ACCEPTED — L3 PARTIAL (read-only host/Nix facts)**
 Date: 2026-12-05
 Baseline HEAD: `01722d3`
-Evidence level: **L2 only**; no real machine, real Nix/Home Manager output, or
-real desktop.
+Evidence level: **L2 plus a partial L3 read-only run**; full L3 (real Home
+Manager version, real flake corpus, real desktop) not run.
 Boundary: read-only machine profile collection. No Apply, no execute, no switch,
 no rollback, no GC, no user-config write.
 
@@ -48,11 +48,24 @@ The 2026-11-22 M11/M12 logs remain the original acceptance evidence; the
 | A7 | **通过** | `load_profile` 4 MiB cap and read-only: `load_profile_accepts_valid_json_without_changing_bytes`, `load_profile_rejects_missing_and_invalid_utf8`, `load_profile_rejects_oversize_unknown_fields_and_old_version`, `profile_load_does_not_apply_or_spawn`. | Local file only. |
 | A8 | **通过** | CLI: `profile_json_is_a_valid_machine_profile_and_does_not_write_fixture`, `profile_human_output_is_a_summary_not_raw_json`, `profile_unknown_argument_is_usage_failure`. | Fixture HOME; no real host. |
 | A9 | **通过** | Core modules (`profile.rs`, `machine_profile.rs`) contain no `std::fs`, `std::process`, `std::env`, `SystemTime`, or network APIs; adapter is the only I/O layer; `check-all.sh` source scan confirms no process spawns in the checked flows. | Source scan, not a formal proof. |
-| A10 | **通过** | L3 explicitly NOT RUN below. | — |
+| A10 | **部分通过（L3 只读子集）** | Real-host `nhs profile --json` exit 0; see `docs/m10-m12-l3-read-only.md`. Full L3 remains NOT RUN. | Host/Nix facts only; no HM version, flake corpus, or desktop. |
+
+## Real-machine status (partial L3)
+
+On 2026-12-05, after the batch commit `8490234`, the built `nhs` binary ran on
+the real host: `nhs profile --json` exited 0 with a real CachyOS/Nix profile
+(Nix 2.35.4, `profile_only` layout, 8 `nix profile` packages, distribution
+`cachyos`, Home Manager present via `nix run` with version `not_probed`, flake
+absent). The same profile was embedded in `nhs export --json`, whose internal
+strict decode and digest verification exited 0. Details, commands and the
+sanitization boundary are in `docs/m10-m12-l3-read-only.md`.
+
+This is L3 evidence for host/Nix/profile collection only. It does not cover the
+real Home Manager binary version, a real flake/lock corpus, or the desktop.
 
 ## Decision
 
-**M10 L2 ACCEPTED. L3 NOT RUN.**
+**M10 L2 ACCEPTED. L3 PARTIAL (read-only host/Nix facts).**
 
 M10 does not change `STATE_VERSION`; the GUI state version 9 in the same batch
 belongs to M11/M12. M10 is the data-model and CLI prerequisite that M11 A11
@@ -60,12 +73,14 @@ consumes via `nhs profile --json`.
 
 ## Explicitly not verified (L3)
 
-- Real-host profile capture on the user's machine (`nhs profile --json` against
-  the real HOME), including real distribution/kernel facts.
-- Real Nix/Home Manager binaries and versions; the host has Nix 2.35.4 and
-  Home Manager only as profile generations, but this pass ran no real probes.
-- Real desktop rendering; GUI profile/migration views remain L2 fixture checks.
-- Any activated system, real flake evaluation, store query, or network access.
+- Real Home Manager binary version (the host exposes it via `nix run`, so the
+  probe is `not_probed`); only the invocation is known.
+- Real flake/lock corpus and any flake evaluation; the host has no flake root.
+- Real snapshot history for export; `nhs export` ran with `no_snapshots`.
+- Real desktop rendering; GUI profile/migration/export views remain L2 fixture
+  checks.
+- Any activated system, store query, or network access.
 
-No commit/push/tag was made by this acceptance pass. `docs/product-roadmap.md`
-is updated separately to record the L2 status.
+The acceptance pass itself made no commit/push/tag; the batch was committed as
+`8490234` on branch `m10-m12-l2-batch` on 2026-12-05 (not pushed, not merged).
+`docs/product-roadmap.md` records the L2/L3 status.

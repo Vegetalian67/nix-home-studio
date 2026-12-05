@@ -2,7 +2,7 @@
 
 Status: **生效中**（负责人 2026-11-08 确认）
 Applies to: 所有后续里程碑、任务卡、代码评审与发布说明
-Baseline commit: `HEAD = 01722d3`（M9 关闭）。2026-12-05 核对时工作区包含未提交的 M10–M12 L2 批次（46 改 + 1 删），以及未跟踪的 `docs/gate-levels.md`、`docs/m10-machine-profile.md`、`docs/m11-migration.md`、`docs/m12-lock-export.md`、`project-reviews/` 等；`.mcp.json` 与 `协作.md` 不属于本项目提交内容。工作区实时状态以 `git status` 为准。
+Baseline commit: `HEAD = 01722d3`（M9 关闭）。2026-12-05 核对时 M10–M12 L2 批次已提交到分支 `m10-m12-l2-batch`（`8490234`），尚未合并到 `master`、未推送；L3 只读记录与文档更新见该分支后续提交。`.mcp.json` 与 `协作.md` 不属于本项目提交内容。工作区实时状态以 `git status` 为准。
 
 这是本项目的长期依据。当代码、任务卡或口头描述与本文件冲突时，先停下来说明冲突，
 由负责人决定改代码还是改本文件；不得由 Agent 自行扩大范围或另立一套路线。
@@ -82,7 +82,7 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 
 | 项目 | 事实 |
 | --- | --- |
-| 分支 / 提交 | `master`，`01722d3`（M9 关闭）；M10–M12 L2 批次在工作区，待提交 |
+| 分支 / 提交 | `master`，`01722d3`（M9 关闭）；M10–M12 L2 批次已提交到分支 `m10-m12-l2-batch`（`8490234`），未合并、未推送 |
 | 标签 | `m6.4` → `2616f2a`（未移动） |
 | 测试门禁 | **708 tests**（workspace 663 + GUI 45），2026-12-05 复核；`check-all.sh` 通过；日志 `/var/tmp/nhs-review-20261205/` |
 | GitHub Actions CI | 历史记录：run `42839249949`（head `75ef2c1`）；2026-11-10 后未再核对 |
@@ -94,8 +94,9 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | M7 (hm) | **只读真机收尾通过 2026-11-16**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；发现并修复 WP7 的 4 个真机缺陷；写路径（真实 plan/validate/apply/diff/backup）仍因本机无可编辑配置而未验证，见 `docs/m7-real-host-closeout.md` |
 | M8 | **只读 Flake Foundation 关闭 2026-11-17**（L2；求值/网络/store/写路径未做），见 `docs/m8-flake-foundation.md` |
 | M9 | **Nix Doctor 关闭 2026-11-17**（L2；真实 nixfmt/statix/deadnix 与真实桌面 L3 未跑），见 `docs/m9-nix-doctor.md` |
-| M10 | **L2 验收通过 2026-12-05**，L3 未跑，见 `docs/m10-machine-profile.md` |
-| M11 / M12 | **L2 验收通过 2026-11-22**，L3 未跑，见 `docs/m11-migration.md`、`docs/m12-lock-export.md` |
+| M10 | **L2 验收通过 2026-12-05**；L3 只读主机/Nix 子集通过（2026-12-05），HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
+| M11 | **L2 验收通过 2026-11-22**；L3 未跑（需第二台机器），见 `docs/m11-migration.md` |
+| M12 | **L2 验收通过 2026-11-22**；L3 只读导出通过（`no_snapshots`，2026-12-05），真实快照语料/GUI/import 未验证，见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
 | 产品激活 / 回滚 | **产品从不执行** `home-manager switch` 或 rollback；E2E 只是测试沙箱 |
 | 真实主机 | profile-only 布局，4 generations，resolved current generation 4，Home Manager 从 store 解析 |
 | 未跟踪文件 | `.mcp.json`、`协作.md`（均不属于本项目提交内容） |
@@ -186,9 +187,9 @@ Domain A 优先做成熟；B–E 不得提前动工。
 | M7 (hm) | Home Manager 完整体验 | 日常配置管理 | **实现完成、只读真机收尾通过（2026-11-16）**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；WP7 经真机发现并修复 4 个缺陷；写路径真机未验证，见 `docs/m7-real-host-closeout.md` |
 | M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | **实现完成、只读验证通过（2026-11-17）**：core AST/lock 解析、adapter 有界只读、Flake 六区块页面、`STATE_VERSION=6`；真机 WebKitGTK 用 fixture HOME 验证，本机无真实 flake 根时 Flake 入口禁用并说明原因。未做求值/网络/store/写路径，见 `docs/m8-flake-foundation.md` |
 | M9 | Nix Doctor | 代码诊断与质量检查 | **实现完成、fixture 验证通过（2026-11-17）**：有界只读诊断（nixfmt/statix/deadnix）、PATH-only 的 nixd/nil 评估、用户根边界、`STATE_VERSION=8`、M9.5 的 nixfmt 预览→Diff→校验→确认→单一写入路径。本机无真实工具与真实桌面验收，见 `docs/m9-nix-doctor.md` |
-| M10 | Machine Profile | 机器环境档案（数据模型优先） | **实现完成、L2 验收通过（2026-12-05）**：`ProfileV1`/`MachineProfileV1` 严格解码与确定性编码、adapter 有界只读采集（2 s/64 KiB/cancel）、`nhs profile --json`；M11 的 A11 复用该出口。L3 未跑，见 `docs/m10-machine-profile.md` |
+| M10 | Machine Profile | 机器环境档案（数据模型优先） | **实现完成、L2 验收通过（2026-12-05）**：`ProfileV1`/`MachineProfileV1` 严格解码与确定性编码、adapter 有界只读采集（2 s/64 KiB/cancel）、`nhs profile --json`；M11 的 A11 复用该出口。L3 只读主机/Nix 子集通过（2026-12-05）；HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
 | M11 | Migration | 跨设备、跨发行版迁移分析与计划 | **L2 验收通过（2026-11-22），L3 未跑**：只读档案比较、九维比较、迁移计划与 step decline，`STATE_VERSION=9`；证据见 `docs/m11-migration.md`；A3/A8 保留范围限制 |
-| M12 | Lock & Export | 配置锁定、导出与复现 | **L2 验收通过（2026-11-22），L3 未跑**：只读导出模型、严格 decode/digest、快照投影与脱敏、`nhs export` stdout；无 GUI/import/restore；证据见 `docs/m12-lock-export.md` |
+| M12 | Lock & Export | 配置锁定、导出与复现 | **L2 验收通过（2026-11-22）；L3 只读导出通过（2026-12-05，`no_snapshots`）**：只读导出模型、严格 decode/digest、快照投影与脱敏、`nhs export` stdout；无 GUI/import/restore；真实快照语料未验证，证据见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
 
 依赖关系：M8 → M10 → M11 → M12 是硬依赖（先理解环境，才能记录档案，才能比较迁移，才能锁定复现）。
 M9 与 M10 可并行，但都不得早于 M8 的解析结果落地。
@@ -351,7 +352,7 @@ Nix Environment
 flake inputs、用户软件包清单。**先做数据模型与导出格式**，不急着做复杂 GUI。
 复用 M8 的 Flake 解析结果。
 
-Status: **L2 验收通过（2026-12-05）；L3 未跑**。`ProfileV1`/`MachineProfileV1`、adapter 有界只读采集与 `nhs profile --json` 已落地；本机真实主机/Nix/Home Manager 探测与真实桌面验证未跑。证据见 `docs/m10-machine-profile.md`。
+Status: **L2 验收通过（2026-12-05）；L3 只读主机/Nix 子集通过（2026-12-05）**。`ProfileV1`/`MachineProfileV1`、adapter 有界只读采集与 `nhs profile --json` 已落地；本机真实 Nix 版本与 profile 事实已采到，真实 Home Manager 版本、真实 flake 语料与真实桌面验证未跑。证据见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md`。
 
 ---
 
@@ -368,7 +369,7 @@ L3 需真实第二台机器、真实 Nix/Home Manager 输出与真实桌面验�
 
 ## 15. M12 — Lock & Export
 
-Status: **L2 验收通过（2026-11-22）；L3 未跑**。只读导出、严格 decode/digest、快照投影与脱敏、`nhs export` stdout 已落地；无 GUI/import/restore。证据见 `docs/m12-lock-export.md`。
+Status: **L2 验收通过（2026-11-22）；L3 只读导出通过（2026-12-05，`no_snapshots`）**。只读导出、严格 decode/digest、快照投影与脱敏、`nhs export` stdout 已落地；无 GUI/import/restore；真实快照语料未验证。证据见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md`。
 
 配置快照、flake 锁定状态、环境导出和复现检查。导出前必须排除密钥、Token、SSH 私钥等
 敏感信息，并提供“导出了什么 / 排除了什么”的清单。
@@ -454,7 +455,7 @@ L3 REAL-MACHINE ACCEPTANCE / L4 CLOSED）。每个阶段结束必须给出：
   真实桌面启动与 AT-SPI 语义已验证；本机平铺合成器未按默认几何显示窗口，键盘
   焦点由自动化回归覆盖。屏幕阅读器语音、125% / 150% 缩放、真实 200% HiDPI、
   表头语音导航仍是环境/辅助技术验证缺口，不得报成通过。
-- **2026-12-05 当前阶段**：M7 只读收尾、M8、M9 已关闭；M10 刚补 L2 记账，M11/M12 L2 已于 2026-11-22 验收；三者的 L3 均未跑，下一步是批次提交与只读 L3。以下 M7 段落保留为历史记录。
+- **2026-12-05 当前阶段**：M7 只读收尾、M8、M9 已关闭；M10 补 L2 记账，M11/M12 L2 已于 2026-11-22 验收；M10/M12 已跑只读 L3 子集，M11 L3 未跑（需第二台机器）。M10–M12 L2 批次提交为 `8490234`（分支 `m10-m12-l2-batch`，未合并/未推送）。以下 M7 段落保留为历史记录。
 - 历史（2026-11-16）当前阶段为 `M7` (hm)：Home Manager 完整体验；WP1 布局识别、WP2 配置状态、
   WP3.1 只读库存、WP3.2 显式增删、WP3.3 冲突提示、WP3.4 搜索分页、
   WP4 错误诊断、WP5 备份说明、WP6 apply 可靠性、WP7 history 交叉校验与
