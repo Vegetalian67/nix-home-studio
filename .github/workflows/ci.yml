@@ -92,3 +92,26 @@ jobs:
           WS_TARGET: ${{ runner.temp }}/target-workspace
           NHS_TOOLCHAIN: +1.98.0
         run: sh crates/nhs-gui/scripts/check-all.sh
+
+  # The Rust/frontend gates above do not prove that the flake outputs build.
+  # Release notes used to list that as a known limitation; this job closes it
+  # on the same Ubuntu runner without touching a user profile or activation.
+  nix:
+    name: nix flake (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+
+      - name: Show Nix version
+        run: nix --version
+
+      - name: Build both Nix outputs
+        run: nix build .#nhs-cli .#nhs-gui --no-link --print-build-logs
+
+      - name: Evaluate the flake checks
+        run: nix flake check --print-build-logs
