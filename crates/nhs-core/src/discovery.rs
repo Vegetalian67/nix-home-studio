@@ -538,6 +538,18 @@ pub fn generation_links(fs: &dyn FsView, profiles: &Path) -> Vec<GenerationLink>
     links
 }
 
+/// Where the resolved profile current came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurrentSource {
+    /// The `home-manager` symlink explicitly matched a generation link.
+    Symlink,
+    /// No matching symlink; the highest generation id was used as a fallback.
+    FallbackHighest,
+    /// No generation was available.
+    #[default]
+    Absent,
+}
+
 /// The generation list plus which generation the `home-manager` profile points at.
 ///
 /// Read-only: this says what is on disk, it never follows, activates or changes a
@@ -547,6 +559,7 @@ pub fn generation_links(fs: &dyn FsView, profiles: &Path) -> Vec<GenerationLink>
 pub struct GenerationState {
     pub generations: Vec<GenerationLink>,
     pub current: Option<u32>,
+    pub current_source: CurrentSource,
 }
 
 /// List the generations and resolve the current one without touching anything.
@@ -554,23 +567,224 @@ pub struct GenerationState {
 pub fn generation_state(fs: &dyn FsView, profiles: &Path) -> GenerationState {
     let generations = generation_links(fs, profiles);
     let current_link = fs.read_link(&profiles.join("home-manager")).ok();
-    let current = current_link
-        .as_ref()
-        .and_then(|target| {
-            generations
-                .iter()
-                .find(|generation| generation.target.as_ref() == Some(target))
-        })
-        .and_then(|generation| generation.id)
-        .or_else(|| {
-            generations
-                .iter()
-                .filter_map(|generation| generation.id)
-                .max()
-        });
+    let matched = current_link.as_ref().and_then(|target| {
+        generations
+            .iter()
+            .find(|generation| generation.target.as_ref() == Some(target))
+    });
+    let (current, current_source) = if let Some(id) = matched.and_then(|generation| generation.id) {
+        (Some(id), CurrentSource::Symlink)
+    } else {
+        let fallback = generations
+            .iter()
+            .filter_map(|generation| generation.id)
+            .max();
+        match fallback {
+            Some(id) => (Some(id), CurrentSource::FallbackHighest),
+            None => (None, CurrentSource::Absent),
+        }
+    };
     GenerationState {
         generations,
         current,
+        current_source,
+    }
+}
+
+/// Engine observations after a complete parse. A partial output must never be
+/// represented by this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineGenerations {
+    pub ids: Vec<u32>,
+    pub current: Option<u32>,
+}
+
+/// Explicit differences between complete profile and engine observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationMismatch {
+    IdSetsDiffer {
+        missing_from_engine: Vec<u32>,
+        extra_in_engine: Vec<u32>,
+    },
+    CurrentDiffers {
+        profile: Option<u32>,
+        engine: Option<u32>,
+    },
+}
+
+/// Why a consistency result cannot be decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationIndeterminate {
+    EngineCurrentMissing,
+    EngineUnavailable {
+        reason: String,
+    },
+    EngineOutputIncomplete {
+        ignored_lines: usize,
+        reason: String,
+    },
+    ProfileCurrentUnconfirmed {
+        fallback: u32,
+    },
+    EngineCurrentNotInIds {
+        current: u32,
+    },
+}
+
+/// Three mutually exclusive consistency results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationCrossCheck {
+    Agree { ids: Vec<u32>, current: Option<u32> },
+    Disagree { mismatch: GenerationMismatch },
+    Indeterminate { reason: GenerationIndeterminate },
+}
+
+impl Default for GenerationCrossCheck {
+    fn default() -> Self {
+        Self::Indeterminate {
+            reason: GenerationIndeterminate::EngineUnavailable {
+                reason: "engine output unavailable".to_string(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for GenerationMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IdSetsDiffer {
+                missing_from_engine,
+                extra_in_engine,
+            } => write!(
+                formatter,
+                "generation ids differ (missing: {missing_from_engine:?}; extra: {extra_in_engine:?})"
+            ),
+            Self::CurrentDiffers { profile, engine } => {
+                write!(
+                    formatter,
+                    "current generation differs (profile: {profile:?}; engine: {engine:?})"
+                )
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for GenerationIndeterminate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EngineCurrentMissing => {
+                formatter.write_str("engine output has no current marker")
+            }
+            Self::EngineUnavailable { reason } => write!(formatter, "engine unavailable: {reason}"),
+            Self::EngineOutputIncomplete {
+                ignored_lines,
+                reason,
+            } if *ignored_lines == 0 => formatter.write_str(reason),
+            Self::EngineOutputIncomplete {
+                ignored_lines,
+                reason,
+            } => write!(formatter, "{reason} ({ignored_lines} ignored line(s))"),
+            Self::ProfileCurrentUnconfirmed { fallback } => write!(
+                formatter,
+                "profile current is unconfirmed; highest id {fallback} is only a fallback"
+            ),
+            Self::EngineCurrentNotInIds { current } => {
+                write!(
+                    formatter,
+                    "engine current id {current} is not in its id list"
+                )
+            }
+        }
+    }
+}
+
+/// Compare complete profile and engine observations without reading anything.
+///
+/// Priority: a confirmed ID-set difference wins over any current evidence
+/// (including `EngineCurrentNotInIds`). Only equal ID sets proceed to current
+/// checks; so an engine current outside its own ID list is indeterminate only
+/// when the ID sets themselves agree.
+#[must_use]
+pub fn assess_generations(
+    profile: &GenerationState,
+    engine: EngineGenerations,
+) -> GenerationCrossCheck {
+    let mut profile_ids: Vec<u32> = profile
+        .generations
+        .iter()
+        .filter_map(|generation| generation.id)
+        .collect();
+    let mut engine_ids = engine.ids;
+    profile_ids.sort_unstable();
+    profile_ids.dedup();
+    engine_ids.sort_unstable();
+    engine_ids.dedup();
+    let missing_from_engine: Vec<u32> = profile_ids
+        .iter()
+        .copied()
+        .filter(|id| !engine_ids.contains(id))
+        .collect();
+    let extra_in_engine: Vec<u32> = engine_ids
+        .iter()
+        .copied()
+        .filter(|id| !profile_ids.contains(id))
+        .collect();
+    if !missing_from_engine.is_empty() || !extra_in_engine.is_empty() {
+        return GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::IdSetsDiffer {
+                missing_from_engine,
+                extra_in_engine,
+            },
+        };
+    }
+    if let Some(current) = engine.current {
+        if !engine_ids.contains(&current) {
+            return GenerationCrossCheck::Indeterminate {
+                reason: GenerationIndeterminate::EngineCurrentNotInIds { current },
+            };
+        }
+    }
+    if profile_ids.is_empty() && engine_ids.is_empty() {
+        if let Some(current) = engine.current {
+            return GenerationCrossCheck::Indeterminate {
+                reason: GenerationIndeterminate::EngineCurrentNotInIds { current },
+            };
+        }
+        if let Some(fallback) = profile.current {
+            return GenerationCrossCheck::Indeterminate {
+                reason: GenerationIndeterminate::ProfileCurrentUnconfirmed { fallback },
+            };
+        }
+        return GenerationCrossCheck::Agree {
+            ids: Vec::new(),
+            current: None,
+        };
+    }
+    if profile.current_source == CurrentSource::FallbackHighest {
+        return GenerationCrossCheck::Indeterminate {
+            reason: GenerationIndeterminate::ProfileCurrentUnconfirmed {
+                fallback: profile
+                    .current
+                    .unwrap_or_else(|| profile_ids.last().copied().unwrap_or_default()),
+            },
+        };
+    }
+    if engine.current.is_none() {
+        return GenerationCrossCheck::Indeterminate {
+            reason: GenerationIndeterminate::EngineCurrentMissing,
+        };
+    }
+    if profile.current != engine.current {
+        return GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::CurrentDiffers {
+                profile: profile.current,
+                engine: engine.current,
+            },
+        };
+    }
+    GenerationCrossCheck::Agree {
+        ids: engine_ids,
+        current: engine.current,
     }
 }
 

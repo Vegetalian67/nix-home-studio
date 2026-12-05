@@ -102,6 +102,58 @@ for (const needle of ["History", "Rolling back is not available", "home-manager-
     process.exit(1);
   }
 }
+const brokenHistory = render("history", {
+  history: {
+    reason_code: "history_read_only",
+    reason: "Rolling back is not available in this version.",
+    generations: [],
+    snapshots: [],
+    snapshots_error: "snapshot broken.json could not be read",
+    cross_check: { state: "unavailable", ids: [], current: null, reason: "engine missing" },
+  },
+});
+const brokenText = brokenHistory.textContent;
+if (!brokenText.includes("could not be read completely")) {
+  console.error(`history error: missing explicit failure in:\n${brokenText}`);
+  process.exit(1);
+}
+if (brokenText.includes("Nothing has been applied")) {
+  console.error("history error: an incomplete list must not look like an empty history");
+  process.exit(1);
+}
+if (!brokenText.includes("unavailable")) {
+  console.error("history error: count heading must say unavailable");
+  process.exit(1);
+}
+const fallbackHistory = render("history", {
+  history: {
+    reason_code: "history_read_only",
+    reason: "Rolling back is not available in this version.",
+    generations: [{ id: 3, link: "/home/t/.local/state/nix/profiles/home-manager-3-link", target: null, current: true, current_source: "fallback-highest" }],
+    snapshots: [],
+    snapshots_error: null,
+    cross_check: { state: "indeterminate", ids: [], current: null, reason: "profile current is unconfirmed" },
+  },
+});
+if (!fallbackHistory.textContent.includes("inferred current")) {
+  fail("fallback current must be labelled inferred");
+}
+if (!fallbackHistory.textContent.includes("cannot be confirmed")) {
+  fail("indeterminate cross-check text missing");
+}
+const disagreeHistory = render("history", {
+  history: {
+    reason_code: "history_read_only",
+    reason: "Rolling back is not available in this version.",
+    generations: [],
+    snapshots: [],
+    snapshots_error: null,
+    cross_check: { state: "disagree", ids: [], current: null, reason: "generation ids differ" },
+  },
+});
+if (!disagreeHistory.textContent.includes("disagree")) {
+  fail("disagreement cross-check text missing");
+}
 const historyButtons = findAll(history, (node) => node.tagName === "BUTTON");
 if (historyButtons.length !== 0) {
   console.error(

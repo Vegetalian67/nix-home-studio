@@ -20,7 +20,7 @@ use nhs_core::discovery::detect;
 use nhs_core::edit::{EditEngine, StateLayout};
 use nhs_core::module::{Scope, Setting, SettingValue};
 use nhs_core::proc::{CancelToken, RealRunner, Stream};
-use nhs_core::validation::{validate, ValidationError, ValidationReport};
+use nhs_core::validation::{validate_on_system, ValidationError, ValidationReport};
 use nhs_core::{EnvView, RealFs};
 
 /// What the process exits with.
@@ -215,8 +215,7 @@ pub fn prepare(options: &Options) -> Result<Prepared, Failure> {
         settings: options.settings.clone(),
         settings_mode: nhs_core::flow::SettingsMode::Replace,
     };
-    nhs_core::flow::prepare(
-        &RealFs,
+    nhs_core::flow::prepare_on_system(
         &discovery.layout,
         &state_dir,
         options.module.as_deref(),
@@ -338,8 +337,7 @@ fn validate_plan(prepared: &Prepared, options: &Options) -> Result<ValidationRep
             }
         }
     };
-    validate(
-        &RealFs,
+    validate_on_system(
         &prepared.layout,
         &prepared.plan,
         &prepared.state_dir,
@@ -432,13 +430,10 @@ pub fn run_apply(options: &Options) -> Result<Exit, Failure> {
         println!("validation passed in {} ms", report.elapsed.as_millis());
     }
 
-    let engine = EditEngine::new(
-        &RealFs,
-        StateLayout {
-            state_dir: prepared.state_dir.clone(),
-            config_root: prepared.config_root.clone(),
-        },
-    );
+    let engine = EditEngine::on_system(StateLayout {
+        state_dir: prepared.state_dir.clone(),
+        config_root: prepared.config_root.clone(),
+    });
     let applied = engine.commit(&prepared.plan).map_err(|error| {
         let exit = refusal_from_edit(&error).exit;
         let message = error.to_string();

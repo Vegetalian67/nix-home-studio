@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use nhs_core::env::EnvView;
 use nhs_core::proc::{
     is_running, CancelToken, CommandSpec, Outcome, Program, RealRunner, RunError, Runner, Stream,
+    DEFAULT_CAPTURE_BYTES,
 };
 
 /// A private directory holding fake programs, plus the matching `EnvView`.
@@ -424,15 +425,112 @@ fn retained_output_is_bounded_while_streaming_continues() {
     );
 }
 
-/// Without a limit the whole output is kept, which is what the diagnostic path
-/// relies on.
+/// The default capture is bounded, but small output is complete.
 #[test]
-fn unbounded_capture_is_the_default() {
+fn default_capture_is_bounded_and_small_output_is_complete() {
     let harness = Harness::new();
     harness.install("nix", "printf 'one\\ntwo\\n'");
     let spec = CommandSpec::new(Program::Nix, harness.workdir());
-    assert_eq!(spec.max_capture_bytes, None);
+    assert_eq!(spec.max_capture_bytes, Some(DEFAULT_CAPTURE_BYTES));
     let outcome = run(&harness, &spec).expect("run");
     assert_eq!(outcome.stdout, "one\ntwo");
     assert!(!outcome.truncated);
+}
+
+/// Exceeding the default keeps the tail and marks the outcome truncated.
+#[test]
+fn default_capture_overrun_keeps_the_tail() {
+    let harness = Harness::new();
+    harness.install(
+        "nix",
+        "i=0\nwhile [ $i -lt 12000 ]; do printf 'line-%05d-0123456789012345678901234567890123456789012345678901234567890123456789012345\\n' $i; i=$((i+1)); done",
+    );
+    let spec = CommandSpec::new(Program::Nix, harness.workdir());
+    let outcome = run(&harness, &spec).expect("run");
+    assert!(outcome.success());
+    assert!(outcome.truncated);
+    assert!(u64::try_from(outcome.stdout.len()).unwrap_or(u64::MAX) <= DEFAULT_CAPTURE_BYTES);
+    assert!(outcome.stdout.contains("line-11999"), "{}", outcome.stdout);
+    assert!(!outcome.stdout.contains("line-00000"));
+}
+
+/// Multiple writes retain the newest tail.
+#[test]
+fn explicit_limit_keeps_the_tail_across_chunks() {
+    let harness = Harness::new();
+    harness.install("nix", "printf 'aaaa\\nbbbb\\ncccc\\ndddd\\n'");
+    let spec = CommandSpec::new(Program::Nix, harness.workdir()).with_max_capture(16);
+    let outcome = run(&harness, &spec).expect("run");
+    assert!(outcome.truncated);
+    assert!(outcome.stdout.ends_with("cccc\ndddd"), "{}", outcome.stdout);
+    assert!(!outcome.stdout.contains("aaaa"));
+}
+
+/// One huge write beyond the limit keeps its last bytes.
+#[test]
+fn explicit_limit_single_huge_write_keeps_last_bytes() {
+    let harness = Harness::new();
+    harness.install("nix", "printf '0123456789'");
+    let spec = CommandSpec::new(Program::Nix, harness.workdir()).with_max_capture(8);
+    let outcome = run(&harness, &spec).expect("run");
+    assert!(outcome.truncated);
+    assert_eq!(outcome.stdout, "23456789");
+}
+
+/// stdout and stderr are metered independently.
+#[test]
+fn stdout_and_stderr_are_truncated_independently() {
+    let harness = Harness::new();
+    harness.install(
+        "nix",
+        "printf 'out-0123456789'; printf 'err-0123456789' >&2",
+    );
+    let spec = CommandSpec::new(Program::Nix, harness.workdir()).with_max_capture(8);
+    let outcome = run(&harness, &spec).expect("run");
+    assert!(outcome.truncated);
+    assert_eq!(outcome.stdout, "23456789");
+    assert_eq!(outcome.stderr, "23456789");
+}
+
+/// The sink receives every line even after capture has been truncated.
+#[test]
+fn sink_still_receives_output_after_capture_truncation() {
+    let harness = Harness::new();
+    harness.install(
+        "nix",
+        "i=0\nwhile [ $i -lt 50 ]; do printf 'row-%02d-012345678901234567890123456789\\n' $i; i=$((i+1)); done",
+    );
+    let spec = CommandSpec::new(Program::Nix, harness.workdir()).with_max_capture(32);
+    let env = harness.env();
+    let runner = RealRunner::new(&env);
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = lines.clone();
+    let mut sink = move |_: Stream, line: &str| {
+        captured.lock().expect("lines").push(line.to_string());
+    };
+    let outcome = runner
+        .run(&spec, &CancelToken::new(), &mut sink)
+        .expect("run");
+    let lines = lines.lock().expect("lines");
+    assert_eq!(lines.len(), 50, "the sink must see every line");
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("row-49-012345678901234567890123456789")
+    );
+    assert!(outcome.truncated);
+}
+
+/// The Doctor's explicit per-tool cap uses the same bounded-tail behavior.
+#[test]
+fn doctor_explicit_capture_limit_keeps_the_tail() {
+    let harness = Harness::new();
+    harness.install(
+        "nix",
+        "i=0\nwhile [ $i -lt 20 ]; do printf 'doctor-%02d-01234567890123456789012345678901\\n' $i; i=$((i+1)); done",
+    );
+    let spec = CommandSpec::new(Program::Nix, harness.workdir()).with_max_capture(64);
+    let outcome = run(&harness, &spec).expect("run");
+    assert!(outcome.truncated);
+    assert!(outcome.stdout.contains("doctor-19"), "{}", outcome.stdout);
+    assert!(!outcome.stdout.contains("doctor-00"), "{}", outcome.stdout);
 }

@@ -7,12 +7,15 @@
 
 use nhs_app::{
     App, ApplyState, DoctorFixState, Event, GenerationCrossCheck, InventoryState, LogStream,
-    Notice, PlanState, ReviewState, Step,
+    MigrationStage, Notice, PlanState, ReviewState, Step,
 };
 use nhs_core::doctor::DoctorReport;
 use nhs_core::edit::Plan;
 use nhs_core::flake::FlakeSnapshot;
+use nhs_core::machine_profile::MachineProfileV1;
+use nhs_core::migration::{profile_digest_available, ComparisonV1, MigrationPlanV1};
 use nhs_core::module::Inventory;
+use nhs_core::profile::{Fact, PackageInventory};
 use nhs_core::validation::ValidationReport;
 use nhs_core::Sha256;
 use serde::Serialize;
@@ -21,7 +24,7 @@ use std::path::PathBuf;
 
 /// Bumped whenever the shape below changes incompatibly. The front end refuses to
 /// render a version it does not know instead of showing half a state.
-pub const STATE_VERSION: u32 = 8;
+pub const STATE_VERSION: u32 = 9;
 
 pub const APP_NAME: &str = "Nix Home Studio";
 pub const APP_IDENTIFIER: &str = "dev.local.nhs.studio";
@@ -67,6 +70,9 @@ pub struct UiState {
     /// Read-only M9 Doctor state and report.
     pub doctor: Option<DoctorView>,
     pub doctor_fix: Option<DoctorFixView>,
+    /// Read-only M11 migration state. Raw profiles stay in the app; this view
+    /// carries summaries and plan decision data only.
+    pub migration: Option<MigrationView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +95,40 @@ pub struct DoctorFixView {
     pub error: Option<String>,
     pub plan: Option<PlanView>,
     pub validation: Option<ValidationView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MigrationView {
+    pub stage: &'static str,
+    pub target: Option<ProfileSummary>,
+    pub source: Option<ProfileSummary>,
+    pub comparison: Option<ComparisonV1>,
+    pub plan: Option<MigrationPlanView>,
+    pub error: Option<String>,
+}
+
+/// Deliberately a summary: no raw profile, absolute path, user, or backup data.
+#[derive(Debug, Serialize)]
+pub struct ProfileSummary {
+    pub format: &'static str,
+    pub version: u32,
+    pub arch: Option<String>,
+    pub distribution: Option<String>,
+    pub nix_version: Option<String>,
+    pub home_manager_version: Option<String>,
+    pub packages: usize,
+    pub nix_profile_packages: usize,
+    pub unknowns: usize,
+    pub digest_available: bool,
+}
+
+/// The plan itself is the decision data; `digest_valid` is computed in Rust so
+/// the front end never has to trust its own digest implementation.
+#[derive(Debug, Serialize)]
+pub struct MigrationPlanView {
+    #[serde(flatten)]
+    pub plan: MigrationPlanV1,
+    pub digest_valid: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,6 +247,7 @@ pub struct HistoryView {
     pub reason: &'static str,
     pub generations: Vec<GenerationView>,
     pub snapshots: Vec<SnapshotView>,
+    pub snapshots_error: Option<String>,
     pub cross_check: CrossCheckView,
 }
 
@@ -223,8 +264,10 @@ pub struct GenerationView {
     pub id: Option<u32>,
     pub link: String,
     pub target: Option<String>,
-    /// True for the generation the `home-manager` profile points at.
+    /// True for the candidate/current generation; see `current_source`.
     pub current: bool,
+    /// `symlink`, `fallback-highest`, or `absent`.
+    pub current_source: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,9 +296,10 @@ pub struct CancelAck {
 
 /// The kinds of background job. Kept as a list so the i18n check can derive the
 /// `action_*` keys the UI needs for `busy` errors.
-pub const JOB_KINDS: [&str; 6] = [
+pub const JOB_KINDS: [&str; 7] = [
     "validation",
     "apply",
+    "profile",
     "doctor",
     "doctor_fix_build",
     "doctor_fix_validate",
@@ -331,6 +375,7 @@ pub struct Capabilities {
     pub apply: bool,
     pub flake: bool,
     pub doctor: bool,
+    pub migration: bool,
 }
 
 /// A failure the UI can show as-is. Never a bare string: the code is stable, the
@@ -428,6 +473,7 @@ impl std::error::Error for BridgeError {}
 /// # Errors
 /// Returns [`BridgeError`] with code `bad_event` when the payload is not an object,
 /// has no `kind`, or names something unknown.
+#[allow(clippy::too_many_lines)]
 pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
     let kind = value
         .get("kind")
@@ -468,6 +514,34 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
         "history" => Ok(Event::HistoryRequested),
         "flake" => Ok(Event::FlakeRequested),
         "doctor" => Ok(Event::DoctorRequested),
+        "migration_target" => Ok(Event::MigrationTargetRequested),
+        "migration_source" => {
+            let path = value
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| BridgeError::bad_event("`migration_source` without `path`."))?;
+            Ok(Event::MigrationSourceRequested {
+                path: PathBuf::from(path),
+            })
+        }
+        "migration_compare" => Ok(Event::MigrationCompareRequested),
+        "migration_plan" => Ok(Event::MigrationPlanRequested),
+        "migration_decline" => {
+            let raw = value
+                .get("ids")
+                .and_then(Value::as_array)
+                .ok_or_else(|| BridgeError::bad_event("`migration_decline` without `ids`."))?;
+            let ids = raw
+                .iter()
+                .map(|id| {
+                    id.as_str().map(str::to_string).ok_or_else(|| {
+                        BridgeError::bad_event("`migration_decline` ids must be strings.")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Event::MigrationStepsDeclineRequested { ids })
+        }
         "doctor_format" => {
             let path = value
                 .get("path")
@@ -497,6 +571,7 @@ pub fn event_from_json(value: &Value) -> Result<Event, BridgeError> {
                 Some("history") => Step::History,
                 Some("flake") => Step::Flake,
                 Some("doctor") => Step::Doctor,
+                Some("migration") => Step::Migration,
                 other => {
                     return Err(BridgeError::bad_event(format!("Unknown step {other:?}.")));
                 }
@@ -541,6 +616,7 @@ pub fn state_of(app: &App) -> UiState {
             apply: true,
             flake: app.flake_available(),
             doctor: app.doctor_available(),
+            migration: true,
         },
         additions: app.additions().to_vec(),
         removals: app.removals().to_vec(),
@@ -588,6 +664,92 @@ pub fn state_of(app: &App) -> UiState {
                     .map(validation_view_for),
             })
         },
+        migration: migration_view(app),
+    }
+}
+
+fn migration_view(app: &App) -> Option<MigrationView> {
+    let migration = app.migration();
+    if migration.stage == MigrationStage::Idle
+        && migration.target.is_none()
+        && migration.source.is_none()
+        && migration.comparison.is_none()
+        && migration.plan.is_none()
+    {
+        return None;
+    }
+    Some(MigrationView {
+        stage: migration.stage.state_code(),
+        target: migration.target.as_ref().map(profile_summary),
+        source: migration.source.as_ref().map(profile_summary),
+        comparison: migration.comparison.clone(),
+        plan: migration
+            .plan
+            .as_ref()
+            .map(|plan| migration_plan_view(plan.clone())),
+        error: migration.error.clone(),
+    })
+}
+
+fn migration_plan_view(plan: MigrationPlanV1) -> MigrationPlanView {
+    let digest_valid = plan.verify_digest();
+    MigrationPlanView { plan, digest_valid }
+}
+
+fn profile_summary(profile: &MachineProfileV1) -> ProfileSummary {
+    let base = profile.base();
+    let packages = match base.packages() {
+        PackageInventory::Known { packages } => packages.len(),
+        PackageInventory::Absent
+        | PackageInventory::NotApplicable
+        | PackageInventory::Invalid { .. }
+        | PackageInventory::Unknown { .. } => 0,
+    };
+    let nix_profile_packages = match profile.nix_profile() {
+        Fact::Known(packages) => packages.len(),
+        Fact::Absent | Fact::Unknown { .. } => 0,
+    };
+    ProfileSummary {
+        format: "nhs-machine-profile",
+        version: profile.version(),
+        arch: fact_string(&base.host().arch),
+        distribution: distribution_text(profile),
+        nix_version: fact_string(&base.toolchain().nix.version),
+        home_manager_version: fact_string(&base.toolchain().home_manager.version),
+        packages,
+        nix_profile_packages,
+        unknowns: base
+            .unknowns()
+            .len()
+            .saturating_add(profile.unknowns().len()),
+        digest_available: profile_digest_available(profile),
+    }
+}
+
+fn fact_string(fact: &Fact<String>) -> Option<String> {
+    match fact {
+        Fact::Known(value) => Some(value.clone()),
+        Fact::Absent | Fact::Unknown { .. } => None,
+    }
+}
+
+fn distribution_text(profile: &MachineProfileV1) -> Option<String> {
+    let Fact::Known(info) = &profile.host_extras().distribution else {
+        return None;
+    };
+    let mut parts = Vec::new();
+    if let Fact::Known(id) = &info.id {
+        parts.push(id.clone());
+    }
+    if let Fact::Known(version) = &info.version_id {
+        parts.push(version.clone());
+    }
+    if !parts.is_empty() {
+        return Some(parts.join(" "));
+    }
+    match &info.pretty_name {
+        Fact::Known(name) => Some(name.clone()),
+        Fact::Absent | Fact::Unknown { .. } => None,
     }
 }
 
@@ -835,8 +997,14 @@ fn history_view(app: &App) -> Option<HistoryView> {
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned()),
                 current: generation.current,
+                current_source: match generation.current_source {
+                    nhs_core::discovery::CurrentSource::Symlink => "symlink",
+                    nhs_core::discovery::CurrentSource::FallbackHighest => "fallback-highest",
+                    nhs_core::discovery::CurrentSource::Absent => "absent",
+                },
             })
             .collect(),
+        snapshots_error: history.snapshots_error.clone(),
         cross_check: match &history.cross_check {
             GenerationCrossCheck::Agree { ids, current } => CrossCheckView {
                 state: "agree",
@@ -844,11 +1012,27 @@ fn history_view(app: &App) -> Option<HistoryView> {
                 current: *current,
                 reason: None,
             },
-            GenerationCrossCheck::Unavailable { reason } => CrossCheckView {
+            GenerationCrossCheck::Disagree { mismatch } => CrossCheckView {
+                state: "disagree",
+                ids: Vec::new(),
+                current: None,
+                reason: Some(mismatch.to_string()),
+            },
+            GenerationCrossCheck::Indeterminate {
+                reason: nhs_core::discovery::GenerationIndeterminate::EngineUnavailable { reason },
+            } => CrossCheckView {
+                // Preserve the historical wire state for engine transport
+                // failures; semantic unknowns use `indeterminate`.
                 state: "unavailable",
                 ids: Vec::new(),
                 current: None,
                 reason: Some(reason.clone()),
+            },
+            GenerationCrossCheck::Indeterminate { reason } => CrossCheckView {
+                state: "indeterminate",
+                ids: Vec::new(),
+                current: None,
+                reason: Some(reason.to_string()),
             },
         },
         snapshots: history
@@ -893,5 +1077,104 @@ pub fn step_name(step: Step) -> &'static str {
         Step::History => "history",
         Step::Flake => "flake",
         Step::Doctor => "doctor",
+        Step::Migration => "migration",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use nhs_core::machine_profile::{DistributionInfo, HostExtras};
+    use nhs_core::migration::{plan, ProfileInput, Role};
+    use nhs_core::profile::{
+        ConfigProfile, HostProfile, PackageInventory, Presence, ProfileUnknownCode, ProfileV1,
+        ToolInvocation, ToolProfile, ToolchainProfile,
+    };
+
+    fn migration_profile(
+        arch: &str,
+        nix_presence: Presence,
+        nix_version: Fact<String>,
+    ) -> MachineProfileV1 {
+        let base = ProfileV1::new(
+            HostProfile {
+                os: Fact::Known("linux".to_string()),
+                arch: Fact::Known(arch.to_string()),
+                user: Fact::Known("tester".to_string()),
+            },
+            ConfigProfile {
+                layout: nhs_core::profile::ConfigLayout::ClassicHome,
+                main_file: Fact::Absent,
+                flake_references_home_nix: Fact::Absent,
+            },
+            ToolchainProfile {
+                nix: ToolProfile {
+                    presence: nix_presence,
+                    version: nix_version,
+                    invocation: Fact::Known(ToolInvocation::OnPath),
+                },
+                home_manager: ToolProfile {
+                    presence: Presence::Present,
+                    version: Fact::Known("26.11".to_string()),
+                    invocation: Fact::Known(ToolInvocation::OnPath),
+                },
+            },
+            Fact::Absent,
+            PackageInventory::Absent,
+            Vec::new(),
+        )
+        .expect("base profile");
+        MachineProfileV1::new(
+            base,
+            HostExtras {
+                distribution: Fact::Known(DistributionInfo {
+                    id: Fact::Known("cachyos".to_string()),
+                    version_id: Fact::Known("1".to_string()),
+                    pretty_name: Fact::Known("CachyOS".to_string()),
+                }),
+                kernel: Fact::Known("6.1.0".to_string()),
+            },
+            Fact::Absent,
+            Vec::new(),
+        )
+        .expect("machine profile")
+    }
+
+    #[test]
+    fn migration_plan_view_rejects_a_tampered_digest() {
+        let target = migration_profile(
+            "x86_64",
+            Presence::Absent,
+            Fact::Unknown {
+                code: ProfileUnknownCode::NotProbed,
+            },
+        );
+        let source = migration_profile(
+            "x86_64",
+            Presence::Present,
+            Fact::Known("2.35.4".to_string()),
+        );
+        let source_input = ProfileInput {
+            role: Role::Source,
+            label: "source".to_string(),
+            profile: &source,
+        };
+        let target_input = ProfileInput {
+            role: Role::Target,
+            label: "target".to_string(),
+            profile: &target,
+        };
+        let valid = plan(&source_input, &target_input).expect("valid plan");
+        let view = migration_plan_view(valid.clone());
+        assert!(view.digest_valid);
+
+        let mut tampered = valid;
+        tampered.tamper_digest_for_test();
+        let view = migration_plan_view(tampered);
+        assert!(!view.digest_valid);
+        let value = serde_json::to_value(&view).expect("view json");
+        assert_eq!(value.get("digest_valid"), Some(&serde_json::json!(false)));
     }
 }

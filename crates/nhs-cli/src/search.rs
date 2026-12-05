@@ -300,7 +300,7 @@ fn run_full(options: &SearchOptions) -> Result<Exit, Failure> {
         limits.timeout = timeout;
     }
 
-    let cached = fullcatalog::load_cached(&RealFs, &state_dir, &resolution);
+    let cached = fullcatalog::load_cached_on_system(&state_dir, &resolution);
     if let Some(snapshot) = &cached {
         eprintln!(
             "nhs: using cached catalogue {} ({} entries) from {}",
@@ -321,8 +321,7 @@ fn run_full(options: &SearchOptions) -> Result<Exit, Failure> {
             eprintln!("nix: {line}");
         }
     };
-    let snapshot = fullcatalog::build(
-        &RealFs,
+    let snapshot = fullcatalog::build_on_system(
         &runner,
         &resolution,
         &state_dir,

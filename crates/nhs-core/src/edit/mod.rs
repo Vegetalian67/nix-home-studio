@@ -43,7 +43,7 @@ use self::backup::{BackupEntry, BackupStore, RestoreGuard};
 use self::hash::Sha256;
 use self::lock::{EditLock, Locked};
 use self::snapshot::{Outcome, Snapshot, SnapshotBackup, SnapshotChange, SnapshotStore};
-use crate::fs::WriteFs;
+use crate::fs::{SystemFs, WriteFs};
 
 /// How a change relates to the file on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +344,16 @@ impl<'a> EditEngine<'a> {
     #[must_use]
     pub fn new(fs: &'a dyn WriteFs, layout: StateLayout) -> Self {
         Self { fs, layout }
+    }
+
+    /// The only real-system writer entry point exposed to other crates.
+    #[must_use]
+    pub fn on_system(layout: StateLayout) -> EditEngine<'static> {
+        static SYSTEM: SystemFs = SystemFs;
+        EditEngine {
+            fs: &SYSTEM,
+            layout,
+        }
     }
 
     /// Plan replacing `path` with `new_text`, reading the current content.
@@ -1253,3 +1263,6 @@ mod tests {
         assert!(validate_snapshot_id("a/b").is_err());
     }
 }
+
+#[cfg(test)]
+mod tests_refit;

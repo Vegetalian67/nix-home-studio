@@ -269,3 +269,44 @@ fn doctor_never_constructs_fix_or_edit_arguments() {
         }
     }
 }
+
+fn core_source(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name))
+        .expect("read core source")
+}
+
+#[test]
+fn real_fs_does_not_implement_write_fs() {
+    let source = core_source("fs.rs");
+    let forbidden = ["impl WriteFs", "for RealFs"].join(" ");
+    assert!(
+        !source.contains(&forbidden),
+        "the raw real filesystem must not be a WriteFs implementation"
+    );
+}
+
+#[test]
+fn system_fs_is_not_public() {
+    let source = core_source("fs.rs");
+    assert!(
+        source.contains("pub(crate) struct SystemFs"),
+        "SystemFs must stay crate-private"
+    );
+    assert!(
+        !source.contains("pub struct SystemFs"),
+        "SystemFs must not be public"
+    );
+}
+
+#[test]
+fn lib_does_not_export_the_activation_constructor() {
+    let source = core_source("lib.rs");
+    let switch_export = source
+        .lines()
+        .find(|line| line.contains("pub use switch::"))
+        .expect("the public switch export line");
+    assert!(
+        !switch_export.contains("switch_command"),
+        "switch_command must not be a product API export"
+    );
+}

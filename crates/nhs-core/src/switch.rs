@@ -21,7 +21,8 @@ use crate::proc::{CommandSpec, Program};
 /// Zero-sized on purpose: it is a token, not a setting. There is no `Default`
 /// and no way to construct one from a `bool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Confirmation(());
+#[allow(dead_code)]
+pub(crate) struct Confirmation(());
 
 impl Confirmation {
     /// Grant permission to build an activation command.
@@ -29,6 +30,7 @@ impl Confirmation {
     /// Call this only after showing the user the exact command line. A refusal
     /// (a missing `--yes`, a closed dialog) must not reach this function.
     #[must_use]
+    #[allow(dead_code)]
     pub fn grant() -> Self {
         Self(())
     }
@@ -64,7 +66,8 @@ impl std::error::Error for SwitchError {}
 /// `confirmation` must be `Some`; passing `None` is the refused path and returns
 /// an error instead of a command. The command is never executed by this crate
 /// without a caller that holds a [`Confirmation`].
-pub fn switch_command(
+#[allow(dead_code)]
+pub(crate) fn switch_command(
     layout: &Layout,
     confirmation: Option<Confirmation>,
 ) -> Result<CommandSpec, SwitchError> {
@@ -74,7 +77,8 @@ pub fn switch_command(
     let (cwd, args) = switch_args(layout)?;
     Ok(CommandSpec::new(Program::HomeManager, cwd)
         .args(args)
-        .with_timeout(Duration::from_mins(10)))
+        .with_timeout(Duration::from_mins(10))
+        .into_confirmed_activation())
 }
 
 /// The activation command as text, without building anything executable.
@@ -126,5 +130,108 @@ fn switch_args(layout: &Layout) -> Result<(PathBuf, Vec<String>), SwitchError> {
             kind: "unknown".to_string(),
             reason: reason.clone(),
         }),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::{switch_command, switch_preview, Confirmation};
+    use crate::discovery::Layout;
+    use crate::proc::{check_activation, CommandSpec, Program, RunError};
+    use crate::validation::build_preview;
+    use std::path::PathBuf;
+
+    fn classic() -> Layout {
+        Layout::ClassicHome {
+            main_file: PathBuf::from("/home/tester/.config/home-manager/home.nix"),
+        }
+    }
+
+    fn flake() -> Layout {
+        Layout::FlakeHome {
+            root: PathBuf::from("/home/tester/dotfiles"),
+            main_file: PathBuf::from("/home/tester/dotfiles/home.nix"),
+            attr: "tester".to_string(),
+        }
+    }
+
+    #[test]
+    fn switch_without_confirmation_is_refused() {
+        for layout in [classic(), flake()] {
+            match switch_command(&layout, None) {
+                Err(super::SwitchError::MissingConfirmation) => {}
+                other => panic!("expected MissingConfirmation, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn switch_with_confirmation_is_the_home_manager_switch_subcommand() {
+        let spec = switch_command(&classic(), Some(Confirmation::grant())).expect("granted");
+        assert_eq!(spec.program, Program::HomeManager);
+        assert_eq!(spec.argv().first().and_then(|a| a.to_str()), Some("switch"));
+
+        let spec = switch_command(&flake(), Some(Confirmation::grant())).expect("granted");
+        assert_eq!(spec.argv().first().and_then(|a| a.to_str()), Some("switch"));
+        assert!(spec.display().contains(".#tester"), "{}", spec.display());
+    }
+
+    #[test]
+    fn build_and_switch_are_distinct_subcommands_with_distinct_argv() {
+        for layout in [classic(), flake()] {
+            let build = build_preview(&layout).expect("build preview");
+            let switch = switch_preview(&layout).expect("switch preview");
+            assert_ne!(build, switch, "build and switch must differ");
+            assert!(build.contains(" build"), "{build}");
+            assert!(!build.contains("switch"), "{build}");
+            assert!(switch.contains(" switch"), "{switch}");
+            assert!(!switch.contains("build"), "{switch}");
+        }
+    }
+
+    #[test]
+    fn the_switch_preview_needs_no_confirmation_because_it_runs_nothing() {
+        let preview = switch_preview(&classic()).expect("preview");
+        assert!(
+            preview.starts_with("home-manager switch"),
+            "the preview is the command line only: {preview}"
+        );
+    }
+
+    #[test]
+    fn a_layout_without_a_configuration_cannot_be_activated() {
+        let layout = Layout::ProfileOnly {
+            profile_dir: PathBuf::from("/home/tester/.local/state/nix/profiles"),
+            generations: Vec::new(),
+        };
+        assert!(matches!(
+            switch_command(&layout, Some(Confirmation::grant())),
+            Err(super::SwitchError::UnsupportedLayout { .. })
+        ));
+        assert!(matches!(
+            switch_preview(&layout),
+            Err(super::SwitchError::UnsupportedLayout { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hand_built_activation_is_refused_at_execution() {
+        let hand_built = CommandSpec::new(Program::HomeManager, "/tmp").arg("switch");
+        match check_activation(&hand_built) {
+            Err(RunError::UnconfirmedActivation { .. }) => {}
+            other => panic!("a spec that never saw a confirmation must be refused, got {other:?}"),
+        }
+
+        let confirmed = switch_command(&classic(), Some(Confirmation::grant())).expect("granted");
+        assert!(check_activation(&confirmed).is_ok());
+
+        let build = CommandSpec::new(Program::HomeManager, "/tmp").arg("build");
+        assert!(check_activation(&build).is_ok());
     }
 }

@@ -13,7 +13,10 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
+use nhs_core::export::{ExportV1, SnapshotStatus};
+use nhs_core::profile::{Fact, ProfileUnknownCode};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -278,4 +281,266 @@ fn config_home_flag_outranks_xdg_and_home() {
         ),
         "--config-home must win over both"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `nhs profile` (M11-P3A)
+// ---------------------------------------------------------------------------
+
+fn run_profile(fixture: &Fixture, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_nhs"))
+        .arg("profile")
+        .args(args)
+        .arg("--home")
+        .arg(&fixture.home)
+        .arg("--config-home")
+        .arg(&fixture.config)
+        .env("HOME", &fixture.home)
+        .env("XDG_CONFIG_HOME", &fixture.config)
+        .env("XDG_STATE_HOME", &fixture.state)
+        .env("PATH", "/nonexistent")
+        .env("USER", "tester")
+        .env("NHS_STORE_ROOT", &fixture.store)
+        .output()
+        .expect("run nhs profile")
+}
+
+fn fixture_contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(path: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if let Ok(bytes) = fs::read(&path) {
+                out.push((path, bytes));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out
+}
+
+fn fixture_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    fn walk(path: &Path, out: &mut Vec<(PathBuf, Vec<u8>, SystemTime)>) {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if let Ok(bytes) = fs::read(&path) {
+                let modified = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .expect("fixture mtime");
+                out.push((path, bytes, modified));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out
+}
+
+fn run_export(fixture: &Fixture, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_nhs"))
+        .arg("export")
+        .args(args)
+        .arg("--home")
+        .arg(&fixture.home)
+        .arg("--config-home")
+        .arg(&fixture.config)
+        .env("HOME", &fixture.home)
+        .env("XDG_CONFIG_HOME", &fixture.config)
+        .env("XDG_STATE_HOME", &fixture.state)
+        .env("PATH", "/nonexistent")
+        .env("USER", "tester")
+        .env("NHS_STORE_ROOT", &fixture.store)
+        .output()
+        .expect("run nhs export")
+}
+
+fn snapshot_dir(fixture: &Fixture) -> PathBuf {
+    fixture.state.join("nix-home-studio").join("snapshots")
+}
+
+fn write_snapshot(fixture: &Fixture, id: &str, body: &str) {
+    let dir = snapshot_dir(fixture);
+    fs::create_dir_all(&dir).expect("create snapshot dir");
+    fs::write(dir.join(format!("{id}.json")), body).expect("write snapshot");
+}
+
+#[test]
+fn export_json_decodes_and_verifies_without_writing() {
+    let fixture = build_profile_only_fixture();
+    let before = fixture_tree(fixture.dir.path());
+    let output = run_export(&fixture, &["--json"]);
+    assert!(
+        output.status.success(),
+        "nhs export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let export =
+        ExportV1::decode(std::str::from_utf8(&output.stdout).expect("UTF-8 export stdout"))
+            .expect("strict export decode");
+    assert!(export.verify_digest());
+    assert_eq!(
+        export.machine().base().host().user,
+        Fact::Unknown {
+            code: ProfileUnknownCode::SensitiveFieldCleared,
+        }
+    );
+    assert_eq!(export.snapshots().status, SnapshotStatus::NoSnapshots);
+    let after = fixture_tree(fixture.dir.path());
+    assert_eq!(before, after, "export must not write or touch the fixture");
+}
+
+#[test]
+fn export_collects_snapshots_and_drops_backups() {
+    let fixture = build_profile_only_fixture();
+    write_snapshot(
+        &fixture,
+        "snap-1",
+        &format!(
+            r#"{{
+              "format_version": 1,
+              "id": "snap-1",
+              "created_unix_secs": 1700000000,
+              "outcome": "applied",
+              "changes": [{{
+                "path": {},
+                "kind": "create",
+                "old_sha256": null,
+                "new_sha256": "{}",
+                "added_lines": 1,
+                "removed_lines": 0
+              }}],
+              "backups": [{{
+                "original": "/secret/original",
+                "stored": "/secret/backup",
+                "sha256": "{}",
+                "existed": true
+              }}]
+            }}"#,
+            serde_json::to_string(&fixture.config.join("home-manager/home.nix"))
+                .expect("path json"),
+            "b".repeat(64),
+            "c".repeat(64)
+        ),
+    );
+    let output = run_export(&fixture, &["--json"]);
+    assert!(
+        output.status.success(),
+        "nhs export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::str::from_utf8(&output.stdout).expect("UTF-8 export stdout");
+    let export = ExportV1::decode(text).expect("strict export decode");
+    assert_eq!(export.snapshots().status, SnapshotStatus::Complete);
+    assert_eq!(export.snapshots().records.len(), 1);
+    let snapshots = serde_json::to_value(export.snapshots()).expect("snapshots json");
+    assert!(snapshots.pointer("/records/0/backups").is_none());
+    assert!(snapshots
+        .pointer("/records/0/changes/0/resolved_from")
+        .is_none());
+    assert!(!text.contains("/secret/original"));
+    assert!(!text.contains("/secret/backup"));
+}
+
+#[test]
+fn export_damaged_snapshot_fails_without_partial_output() {
+    let fixture = build_profile_only_fixture();
+    write_snapshot(&fixture, "bad", "{ not json");
+    let output = run_export(&fixture, &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "no partial JSON may be printed");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("snapshot"),
+        "stderr must name the snapshot failure"
+    );
+}
+
+#[test]
+fn export_restore_is_refused_and_reads_nothing() {
+    let output = Command::new(env!("CARGO_BIN_EXE_nhs"))
+        .args([
+            "export",
+            "--restore",
+            "--home",
+            "/nonexistent/nhs-m12-e-home",
+            "--config-home",
+            "/nonexistent/nhs-m12-e-config",
+        ])
+        .env("HOME", "/nonexistent/nhs-m12-e-home")
+        .env("XDG_CONFIG_HOME", "/nonexistent/nhs-m12-e-config")
+        .env("XDG_STATE_HOME", "/nonexistent/nhs-m12-e-state")
+        .env("PATH", "/nonexistent")
+        .output()
+        .expect("run nhs export --restore");
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("separate safety review"),
+        "restore refusal must name the safety review"
+    );
+}
+
+#[test]
+fn export_unknown_argument_is_usage_failure() {
+    let fixture = build_profile_only_fixture();
+    let output = run_export(&fixture, &["--not-an-export-option"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn profile_json_is_a_valid_machine_profile_and_does_not_write_fixture() {
+    let fixture = build_profile_only_fixture();
+    let before = fixture_contents(fixture.dir.path());
+    let output = run_profile(&fixture, &["--json"]);
+    assert!(
+        output.status.success(),
+        "nhs profile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let profile = nhs_core::profile::MachineProfileV1::decode(
+        std::str::from_utf8(&output.stdout).expect("UTF-8 stdout"),
+    )
+    .expect("strict profile decode");
+    assert_eq!(
+        profile.format(),
+        nhs_core::profile::MachineProfileFormat::NhsMachineProfile
+    );
+    assert_eq!(profile.version(), 1);
+    let after = fixture_contents(fixture.dir.path());
+    assert_eq!(before, after, "profile must not write the fixture");
+}
+
+#[test]
+fn profile_human_output_is_a_summary_not_raw_json() {
+    let fixture = build_profile_only_fixture();
+    let output = run_profile(&fixture, &[]);
+    assert!(
+        output.status.success(),
+        "nhs profile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("format: nhs-machine-profile"));
+    assert!(stdout.contains("arch:"));
+    assert!(stdout.contains("digest:"));
+    assert!(!stdout.contains("\"format\":\"nhs-machine-profile\""));
+}
+
+#[test]
+fn profile_unknown_argument_is_usage_failure() {
+    let fixture = build_profile_only_fixture();
+    let output = run_profile(&fixture, &["--bogus"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
 }

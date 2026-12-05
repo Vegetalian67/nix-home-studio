@@ -45,7 +45,7 @@ impl Fixture {
     }
 
     fn engine(&self) -> EditEngine<'_> {
-        EditEngine::new(&RealFs, self.layout())
+        EditEngine::on_system(self.layout())
     }
 
     fn write_module(&self, text: &str) {

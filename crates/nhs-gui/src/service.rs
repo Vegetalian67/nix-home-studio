@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nhs_adapter::Session;
-use nhs_app::{App, ApplyResult, DoctorResult, Event, Intent};
+use nhs_app::{App, ApplyResult, DoctorFixFailure, DoctorResult, Event, Intent};
 use nhs_core::proc::Stream;
 
 use crate::bridge::{state_of, BridgeError, BusyInfo, CancelAck, UiState};
@@ -165,9 +165,28 @@ impl Service {
                         .app
                         .handle(self.inner.session.plan(revision, &additions, &removals));
                 }
-                Intent::LoadHistory => response = core.app.handle(self.inner.session.history()),
+                Intent::LoadHistory => {
+                    // History is synchronous here. Clear a cancellation left by
+                    // an earlier Apply/Validate; a cancel arriving after this
+                    // reset is still observed by the history runner.
+                    self.inner.session.reset_cancel();
+                    response = core.app.handle(self.inner.session.history());
+                }
                 Intent::LoadFlake { attempt } => {
                     response = core.app.handle(self.inner.session.flake(attempt));
+                }
+                Intent::LoadTargetProfile => {
+                    self.inner.session.reset_cancel();
+                    job = Some((core.register("profile", 0, 0), Intent::LoadTargetProfile));
+                    break;
+                }
+                Intent::LoadSourceProfile { path } => {
+                    // Source import is a short, synchronous read. It never writes
+                    // and never enters the write path; the result goes straight
+                    // back through the state machine.
+                    let result =
+                        nhs_adapter::load_profile(&path).map_err(|error| error.to_string());
+                    response = core.app.handle(Event::MigrationSourceLoaded { result });
                 }
                 Intent::LoadDoctor { attempt, root } => {
                     self.inner.session.reset_cancel();
@@ -317,6 +336,9 @@ impl Inner {
                 self.session.validate(revision, attempt, &mut sink)
             }
             Intent::Apply { revision } => self.session.apply(revision),
+            Intent::LoadTargetProfile => Event::MigrationTargetLoaded {
+                result: self.session.profile().map_err(|error| error.to_string()),
+            },
             Intent::LoadDoctor { attempt, root } => self.session.doctor(attempt, &root),
             Intent::BuildDoctorFix {
                 attempt,
@@ -386,6 +408,11 @@ impl Inner {
                                 .to_string(),
                         },
                     });
+                } else if running.kind == "profile" {
+                    core.app.handle(Event::MigrationTargetLoaded {
+                        result: Err("the background worker could not start; no profile was read"
+                            .to_string()),
+                    });
                 } else if running.kind == "doctor" {
                     core.app.handle(Event::DoctorFinished {
                         attempt: running.attempt,
@@ -401,7 +428,7 @@ impl Inner {
                 ) {
                     core.app.handle(Event::DoctorFixFailed {
                         attempt: running.attempt,
-                        code: "worker_start_failed".to_string(),
+                        code: DoctorFixFailure::WorkerStartFailed,
                         detail: "the background worker could not start; nothing was written"
                             .to_string(),
                     });

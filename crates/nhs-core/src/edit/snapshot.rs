@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::hash::Sha256;
+use crate::fs::SystemFs;
 use crate::fs::WriteFs;
 
 /// Bumped whenever the on-disk shape changes. Read back and checked on load.
@@ -101,6 +102,16 @@ impl<'a> SnapshotStore<'a> {
         }
     }
 
+    /// The only real-system snapshot entry point exposed to other crates.
+    #[must_use]
+    pub fn on_system(state_dir: &Path) -> SnapshotStore<'static> {
+        static SYSTEM: SystemFs = SystemFs;
+        SnapshotStore {
+            fs: &SYSTEM,
+            root: state_dir.join(SNAPSHOT_DIR),
+        }
+    }
+
     /// Directory holding every snapshot.
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -159,12 +170,19 @@ impl<'a> SnapshotStore<'a> {
         Ok(snapshot)
     }
 
-    /// Most recent snapshot that reached `Applied`, by `created_unix_secs`.
-    pub fn last_applied(&self) -> io::Result<Option<Snapshot>> {
-        let Ok(entries) = self.fs.read_dir(&self.root) else {
-            return Ok(None);
+    /// Every stored snapshot, or an explicit error.
+    ///
+    /// A missing directory means "no snapshots were recorded"; any other read
+    /// failure is an error, not an empty list. A record that exists but cannot
+    /// be parsed is also an error: silently dropping it would let Export treat
+    /// an incomplete history as complete (M10 gate, review item B05).
+    pub fn list_all(&self) -> io::Result<Vec<Snapshot>> {
+        let entries = match self.fs.read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
         };
-        let mut best: Option<Snapshot> = None;
+        let mut snapshots = Vec::new();
         for entry in entries {
             let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
                 continue;
@@ -172,21 +190,30 @@ impl<'a> SnapshotStore<'a> {
             let Some(id) = name.strip_suffix(".json") else {
                 continue;
             };
-            let Ok(snapshot) = self.load(id) else {
-                continue;
-            };
-            if snapshot.outcome != Outcome::Applied {
-                continue;
-            }
-            let better = best.as_ref().is_none_or(|current| {
-                (snapshot.created_unix_secs, &snapshot.id)
-                    > (current.created_unix_secs, &current.id)
-            });
-            if better {
-                best = Some(snapshot);
+            match self.load(id) {
+                Ok(snapshot) => snapshots.push(snapshot),
+                // Deleted between the listing and the read: not corruption.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("snapshot {id} could not be read: {error}"),
+                    ));
+                }
             }
         }
-        Ok(best)
+        Ok(snapshots)
+    }
+
+    /// Most recent snapshot that reached `Applied`, by `created_unix_secs`.
+    pub fn last_applied(&self) -> io::Result<Option<Snapshot>> {
+        Ok(self
+            .list_all()?
+            .into_iter()
+            .filter(|snapshot| snapshot.outcome == Outcome::Applied)
+            .max_by(|left, right| {
+                (left.created_unix_secs, &left.id).cmp(&(right.created_unix_secs, &right.id))
+            }))
     }
 }
 

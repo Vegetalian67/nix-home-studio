@@ -23,6 +23,7 @@ use serde::Serialize;
 use crate::classify::Diagnosis;
 use crate::discovery::Layout;
 use crate::edit::{EditEngine, Plan, StateLayout};
+use crate::fs::SystemFs;
 use crate::fs::WriteFs;
 use crate::proc::{CancelToken, CommandSpec, Outcome, Program, RunError, Runner, Stream};
 
@@ -167,6 +168,18 @@ pub struct ValidationRecord {
 ///
 /// `state_dir` holds the scratch tree, its engine state and the failure record.
 /// The live tree is only ever read.
+pub fn validate_on_system(
+    layout: &Layout,
+    plan: &Plan,
+    state_dir: &Path,
+    runner: &dyn Runner,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Stream, &str),
+) -> Result<ValidationReport, ValidationError> {
+    static SYSTEM: SystemFs = SystemFs;
+    validate(&SYSTEM, layout, plan, state_dir, runner, cancel, sink)
+}
+
 pub fn validate(
     fs: &dyn WriteFs,
     layout: &Layout,
@@ -189,6 +202,22 @@ pub fn validate(
 }
 
 /// [`validate`] with explicit limits, for tests and for a future setting.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_with_limits_on_system(
+    layout: &Layout,
+    plan: &Plan,
+    state_dir: &Path,
+    runner: &dyn Runner,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Stream, &str),
+    limits: Limits,
+) -> Result<ValidationReport, ValidationError> {
+    static SYSTEM: SystemFs = SystemFs;
+    validate_with_limits(
+        &SYSTEM, layout, plan, state_dir, runner, cancel, sink, limits,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn validate_with_limits(
     fs: &dyn WriteFs,

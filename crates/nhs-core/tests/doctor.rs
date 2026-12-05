@@ -180,14 +180,14 @@ fn doctor_exact_argv_and_stdin_are_bounded_and_statix_stdin_is_remapped() {
     let calls = runner.calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].program, Program::Nixfmt);
-    assert!(calls[0].args.is_empty());
+    assert!(calls[0].argv().is_empty());
     assert_eq!(
         calls[0].stdin.as_deref(),
         Some(b"{\n  x = 1;\n}\n".as_slice())
     );
     assert_eq!(calls[1].program, Program::Statix);
     assert_eq!(
-        calls[1].args,
+        calls[1].argv(),
         vec![
             OsString::from("check"),
             OsString::from("--stdin"),
@@ -200,7 +200,7 @@ fn doctor_exact_argv_and_stdin_are_bounded_and_statix_stdin_is_remapped() {
     assert!(calls[1].stdin.is_some());
     assert_eq!(calls[2].program, Program::Deadnix);
     assert_eq!(
-        calls[2].args,
+        calls[2].argv(),
         vec![
             OsString::from("--output-format"),
             OsString::from("json"),
@@ -624,7 +624,7 @@ fn doctor_canonicalizes_the_user_root_for_cwd_and_statix_config() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].cwd, Path::new("/home/tester/real"));
     assert_eq!(
-        calls[0].args,
+        calls[0].argv(),
         vec![
             OsString::from("check"),
             OsString::from("--stdin"),

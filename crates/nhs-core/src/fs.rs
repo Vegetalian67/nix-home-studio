@@ -121,7 +121,11 @@ impl FsView for RealFs {
 /// [`WriteFs::write_new`] must **fail when the path already exists**; it backs
 /// the lock file and the temporary file used for atomic replacement. Implementors
 /// must not follow a final symlink when replacing.
-pub trait WriteFs: FsView {
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait WriteFs: FsView + sealed::Sealed {
     /// Create every missing directory in `path`.
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     /// Write `bytes` to `path`, creating it, or truncating it if it exists.
@@ -163,7 +167,44 @@ pub trait WriteFs: FsView {
     }
 }
 
-impl WriteFs for RealFs {
+/// The only real-filesystem writer. It is crate-private so downstream crates
+/// cannot obtain a raw write handle and bypass `EditEngine`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SystemFs;
+
+impl FsView for SystemFs {
+    fn exists(&self, p: &Path) -> bool {
+        RealFs.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        RealFs.is_dir(p)
+    }
+    fn is_symlink(&self, p: &Path) -> bool {
+        RealFs.is_symlink(p)
+    }
+    fn read_to_string(&self, p: &Path) -> io::Result<String> {
+        RealFs.read_to_string(p)
+    }
+    fn read_bytes(&self, p: &Path) -> io::Result<Vec<u8>> {
+        RealFs.read_bytes(p)
+    }
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        RealFs.read_link(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        RealFs.read_dir(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        RealFs.canonicalize(p)
+    }
+    fn metadata(&self, p: &Path) -> io::Result<FileMeta> {
+        RealFs.metadata(p)
+    }
+}
+
+impl sealed::Sealed for SystemFs {}
+
+impl WriteFs for SystemFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         fs::create_dir_all(path)
     }
@@ -222,6 +263,8 @@ impl MemFs {
         self.insert_node(path, node);
     }
 }
+
+impl sealed::Sealed for MemFs {}
 
 impl WriteFs for MemFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {

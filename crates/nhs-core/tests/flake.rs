@@ -603,3 +603,43 @@ fn partial_facts_carry_their_own_unsupported_unknown() {
         .iter()
         .any(|u| u.code == UnknownCode::UnsupportedSyntax && u.scope == "nixos"));
 }
+
+/// NHS-B04: strict decoding must reject fields this schema does not know.
+#[test]
+fn snapshot_rejects_unknown_fields() {
+    let parsed = snapshot(
+        FileInput::found("/home/t/flake/flake.nix".into(), FLAKE.to_string()),
+        FileInput::found("/home/t/flake/flake.lock".into(), LOCK.to_string()),
+    );
+    let mut value = serde_json::to_value(parsed).expect("snapshot JSON");
+    value["unknown_field"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<nhs_core::flake::FlakeSnapshot>(value).is_err());
+}
+
+/// NHS-B04: a snapshot must survive a JSON round trip unchanged, so Lock &
+/// Export can persist it without inventing a second schema.
+#[test]
+fn snapshot_round_trips_through_json() {
+    let parsed = snapshot(
+        FileInput::found("/home/t/flake/flake.nix".into(), FLAKE.to_string()),
+        FileInput::found("/home/t/flake/flake.lock".into(), LOCK.to_string()),
+    );
+    let encoded = serde_json::to_string(&parsed).expect("serialize");
+    let decoded: nhs_core::flake::FlakeSnapshot =
+        serde_json::from_str(&encoded).expect("deserialize");
+    assert_eq!(decoded, parsed);
+
+    let png_states = snapshot(
+        FileInput::state(
+            "/home/t/flake/flake.nix".into(),
+            FileState::TooLarge {
+                limit: 2 * 1024 * 1024,
+            },
+        ),
+        FileInput::state("/home/t/flake/flake.lock".into(), FileState::Missing),
+    );
+    let encoded = serde_json::to_string(&png_states).expect("serialize states");
+    let decoded: nhs_core::flake::FlakeSnapshot =
+        serde_json::from_str(&encoded).expect("deserialize states");
+    assert_eq!(decoded, png_states);
+}

@@ -36,6 +36,18 @@ use crate::env::EnvView;
 /// How often the run loop checks for cancellation, timeout and exit.
 const POLL: Duration = Duration::from_millis(20);
 
+/// Extra bytes allowed before a batch tail trim; keeps per-line pushes from
+/// moving the whole buffer on every line.
+const CAPTURE_TRIM_SLACK: usize = 64 * 1024;
+
+/// Default retained bytes per stream.
+///
+/// The sink always receives every line; this only bounds the copy returned in
+/// [`Outcome`]. One MiB is deliberately larger than the diagnostic window and
+/// small enough that two chatty streams cannot pin an unbounded amount of
+/// memory in the GUI process.
+pub const DEFAULT_CAPTURE_BYTES: u64 = 1024 * 1024;
+
 /// A program this application may run.
 ///
 /// Deliberately an enum: the allowlist is enforced by the type system, not by a
@@ -109,7 +121,11 @@ pub struct CommandSpec {
     /// Which allowlisted program to run.
     pub program: Program,
     /// Arguments, passed one by one — never joined into a shell command.
-    pub args: Vec<OsString>,
+    ///
+    /// Private: an argv is only ever put together by this crate. Other crates read it with
+    /// [`CommandSpec::argv`], so they cannot graft `switch` onto a spec the allowlist did not
+    /// produce.
+    args: Vec<OsString>,
     /// Working directory. Validating always runs in a scratch copy.
     pub cwd: PathBuf,
     /// Wall-clock limit for the whole run.
@@ -123,15 +139,19 @@ pub struct CommandSpec {
     pub stdin: Option<Vec<u8>>,
     /// Retain at most this many bytes of each stream in [`Outcome`].
     ///
-    /// `None` keeps everything, which is what the diagnostic path wants: the
-    /// classifier reads the *end* of a build log, so truncating there would lose
-    /// the error. A caller that streams a large catalogue sets a bound, because
-    /// there the interesting output is consumed line by line and the retained
-    /// copy only needs to be bounded, not complete.
+    /// The default is [`DEFAULT_CAPTURE_BYTES`] per stream; `None` also means
+    /// that default, never an unbounded buffer. A caller that streams a large
+    /// catalogue may choose a smaller bound.
     ///
-    /// The limit applies to retention only: every line still reaches the sink,
-    /// and the child is never blocked by it.
+    /// The retained copy keeps the **tail** so a failed build's last error
+    /// survives. The limit applies to retention only: every line still reaches
+    /// the sink, and the child is never blocked by it.
     pub max_capture_bytes: Option<u64>,
+    /// True only for a spec built by [`crate::switch::switch_command`].
+    ///
+    /// Not a setting: it records that a [`crate::switch::Confirmation`] was present when the
+    /// command was built, and [`check_activation`] refuses an activation command without it.
+    activation_confirmed: bool,
 }
 
 impl CommandSpec {
@@ -145,7 +165,8 @@ impl CommandSpec {
             timeout: Duration::from_secs(300),
             kill_grace: Duration::from_secs(2),
             stdin: None,
-            max_capture_bytes: None,
+            max_capture_bytes: Some(DEFAULT_CAPTURE_BYTES),
+            activation_confirmed: false,
         }
     }
 
@@ -164,6 +185,27 @@ impl CommandSpec {
         S: Into<OsString>,
     {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// The argv.
+    ///
+    /// Read-only for every other crate: building an argv happens through the constructors in
+    /// this module and in [`crate::switch`] / [`crate::validation`]. Named `argv` because
+    /// [`CommandSpec::args`] is the builder.
+    #[must_use]
+    pub fn argv(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// Mark this spec as the activation command a confirmation was shown for.
+    ///
+    /// Crate-private on purpose: [`crate::switch::switch_command`] is the only caller, and it
+    /// only gets here by holding a [`crate::switch::Confirmation`].
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn into_confirmed_activation(mut self) -> Self {
+        self.activation_confirmed = true;
         self
     }
 
@@ -250,8 +292,8 @@ pub struct Outcome {
     pub timed_out: bool,
     pub stdout: String,
     pub stderr: String,
-    /// True when a stream was longer than [`CommandSpec::max_capture_bytes`] and
-    /// the retained copy stops at the limit. The sink saw every line regardless.
+    /// True when either retained stream exceeded its capture limit and only its
+    /// tail remains. The sink saw every line regardless.
     pub truncated: bool,
 }
 
@@ -276,6 +318,8 @@ pub enum RunError {
     Wait { program: Program, source: io::Error },
     /// Writing the requested stdin failed.
     Stdin { program: Program, source: io::Error },
+    /// An activation command that was built without a [`crate::switch::Confirmation`].
+    UnconfirmedActivation { program: Program },
 }
 
 impl std::fmt::Display for RunError {
@@ -297,8 +341,29 @@ impl std::fmt::Display for RunError {
             Self::Stdin { program, source } => {
                 write!(f, "could not write stdin for `{program}`: {source}")
             }
+            Self::UnconfirmedActivation { program } => write!(
+                f,
+                "refusing to run `{program} switch`: activation needs a confirmation token \
+                 (see switch::switch_command)"
+            ),
         }
     }
+}
+
+/// Refuse an activation command that no confirmation produced.
+///
+/// The token in [`crate::switch`] protects the callers that go through `switch_command`. A
+/// hand-built spec could still name `home-manager switch`, so execution is the last place to
+/// catch it: [`RealRunner`] calls this before it resolves a program or spawns anything.
+pub fn check_activation(spec: &CommandSpec) -> Result<(), RunError> {
+    let is_activation = spec.program == Program::HomeManager
+        && spec.args.first().and_then(|a| a.to_str()) == Some("switch");
+    if is_activation && !spec.activation_confirmed {
+        return Err(RunError::UnconfirmedActivation {
+            program: spec.program,
+        });
+    }
+    Ok(())
 }
 
 impl std::error::Error for RunError {}
@@ -352,6 +417,7 @@ impl Runner for RealRunner<'_> {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(Stream, &str),
     ) -> Result<Outcome, RunError> {
+        check_activation(spec)?;
         let executable = self.resolve(spec.program)?;
         let has_stdin = spec.stdin.is_some();
         let mut command = Command::new(&executable);
@@ -428,13 +494,14 @@ impl Runner for RealRunner<'_> {
                         });
                     }
                 }
+                let (stdout, stderr, truncated) = out.finish();
                 return Ok(Outcome {
                     status,
                     cancelled,
                     timed_out,
-                    stdout: out.stdout,
-                    stderr: out.stderr,
-                    truncated: out.truncated,
+                    stdout,
+                    stderr,
+                    truncated,
                 });
             }
 
@@ -475,47 +542,83 @@ where
     });
 }
 
-/// Collected output, kept as lines and bounded on request.
+/// Collected output, kept as bytes with a bounded tail.
+///
+/// The sink is the unbounded data path; this buffer is only the copy returned in
+/// `Outcome`. Keeping bytes rather than `String` lets the tail start at an
+/// arbitrary byte offset, which is then advanced to a valid UTF-8 boundary
+/// before decoding. stdout and stderr have independent buffers and limits.
 #[derive(Default)]
 struct Collected {
-    stdout: String,
-    stderr: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
     truncated: bool,
-    limit: Option<u64>,
+    limit: u64,
 }
 
 impl Collected {
     fn with_limit(limit: Option<u64>) -> Self {
         Self {
-            limit,
+            limit: limit.unwrap_or(DEFAULT_CAPTURE_BYTES),
             ..Self::default()
         }
     }
 
     fn push(&mut self, stream: Stream, line: &str) {
-        if let Some(limit) = self.limit {
-            let used = match stream {
-                Stream::Stdout => self.stdout.len(),
-                Stream::Stderr => self.stderr.len(),
-            };
-            let needed = u64::try_from(used)
-                .unwrap_or(u64::MAX)
-                .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
-                .saturating_add(1);
-            if needed > limit {
-                self.truncated = true;
-                return;
-            }
-        }
         let target = match stream {
             Stream::Stdout => &mut self.stdout,
             Stream::Stderr => &mut self.stderr,
         };
         if !target.is_empty() {
-            target.push('\n');
+            target.push(b'\n');
         }
-        target.push_str(line);
+        target.extend_from_slice(line.as_bytes());
+        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        if target.len() > limit {
+            self.truncated = true;
+        }
+        if target.len() > limit.saturating_add(CAPTURE_TRIM_SLACK) {
+            trim_tail(target, limit);
+        }
     }
+
+    fn finish(mut self) -> (String, String, bool) {
+        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        if self.stdout.len() > limit || self.stderr.len() > limit {
+            self.truncated = true;
+        }
+        trim_tail(&mut self.stdout, limit);
+        trim_tail(&mut self.stderr, limit);
+        (
+            decode_tail(self.stdout),
+            decode_tail(self.stderr),
+            self.truncated,
+        )
+    }
+}
+
+/// Keep only the final `limit` bytes. The caller has already marked truncation.
+fn trim_tail(target: &mut Vec<u8>, limit: usize) {
+    if target.len() > limit {
+        target.drain(..target.len().saturating_sub(limit));
+    }
+}
+
+/// Decode a byte tail, dropping only a leading partial UTF-8 character.
+///
+/// A cut at the tail can start in the middle of a multi-byte character, so at
+/// most three leading continuation bytes are skipped. Invalid bytes elsewhere
+/// are left to `from_utf8_lossy` (rendered as U+FFFD), preserving the rest of
+/// the tail instead of discarding it.
+fn decode_tail(mut bytes: Vec<u8>) -> String {
+    let mut start = 0;
+    while start < 3 && bytes.get(start).is_some_and(|byte| byte & 0xC0 == 0x80) {
+        start = start.saturating_add(1);
+    }
+    if start > 0 {
+        bytes.drain(..start);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Signal the process group led by `pid`.
@@ -584,5 +687,82 @@ mod tests {
             spec.display(),
             "nix build --dry-run .#homeConfigurations.me.activationPackage"
         );
+    }
+    #[test]
+    fn collected_keeps_a_tail_not_a_head() {
+        let mut out = Collected::with_limit(Some(14));
+        out.push(Stream::Stdout, "aaaa");
+        out.push(Stream::Stdout, "bbbb");
+        out.push(Stream::Stdout, "cccc");
+        out.push(Stream::Stdout, "dddd");
+        let (stdout, stderr, truncated) = out.finish();
+        assert!(truncated);
+        assert_eq!(stdout, "bbbb\ncccc\ndddd");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn collected_single_write_and_zero_limit_are_bounded() {
+        let mut out = Collected::with_limit(Some(8));
+        out.push(Stream::Stdout, "0123456789");
+        let (stdout, _, truncated) = out.finish();
+        assert!(truncated);
+        assert_eq!(stdout, "23456789");
+
+        let empty = Collected::with_limit(Some(8));
+        let (stdout, stderr, truncated) = empty.finish();
+        assert!(!truncated);
+        assert!(stdout.is_empty() && stderr.is_empty());
+
+        let mut zero = Collected::with_limit(Some(0));
+        zero.push(Stream::Stderr, "x");
+        let (_, stderr, truncated) = zero.finish();
+        assert!(truncated);
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn collected_utf8_boundary_is_safe() {
+        let mut out = Collected::with_limit(Some(5));
+        out.push(Stream::Stdout, "éééé");
+        let (stdout, _, truncated) = out.finish();
+        assert!(truncated);
+        assert_eq!(stdout, "éé");
+        assert!(std::str::from_utf8(stdout.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn collected_stdout_and_stderr_are_independent() {
+        let mut out = Collected::with_limit(Some(5));
+        out.push(Stream::Stdout, "abc");
+        out.push(Stream::Stdout, "def");
+        out.push(Stream::Stderr, "123");
+        out.push(Stream::Stderr, "456");
+        let (stdout, stderr, truncated) = out.finish();
+        assert!(truncated);
+        assert_eq!(stdout, "c\ndef");
+        assert_eq!(stderr, "3\n456");
+    }
+    #[test]
+    fn collected_invalid_bytes_do_not_erase_the_tail() {
+        assert_eq!(decode_tail(b"abc\xffdef".to_vec()), "abc\u{fffd}def");
+        assert_eq!(decode_tail(b"abc\xff".to_vec()), "abc\u{fffd}");
+        assert!(!decode_tail(b"abc\xffdef".to_vec()).is_empty());
+    }
+
+    #[test]
+    fn collected_batch_trim_keeps_the_final_limit() {
+        let mut out = Collected::with_limit(Some(8));
+        for index in 0..10_000 {
+            out.push(Stream::Stdout, &format!("line-{index:05}"));
+        }
+        assert!(
+            out.stdout.len() <= 8 + CAPTURE_TRIM_SLACK,
+            "the batch buffer grew past the slack"
+        );
+        let (stdout, _, truncated) = out.finish();
+        assert!(truncated);
+        assert!(stdout.len() <= 8, "tail length was {}", stdout.len());
+        assert!(stdout.ends_with("09999"), "{stdout}");
     }
 }

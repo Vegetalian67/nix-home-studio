@@ -40,16 +40,23 @@ pub mod doctor;
 pub mod donated;
 pub mod edit;
 pub mod env;
+pub mod export;
 pub mod flake;
 pub mod flow;
 pub mod fs;
 pub mod fullcatalog;
 pub mod import;
+pub mod machine_profile;
+pub mod migration;
 pub mod module;
 pub mod proc;
+pub mod profile;
 pub mod revision;
 pub mod rollback;
 pub mod switch;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod test_support;
 pub mod toolchain;
 pub mod validation;
 
@@ -67,8 +74,8 @@ pub use module::{
     check_target, inventory as parse_inventory, system_only_paths, Inventory, InventoryProblem,
     ManagedBlock, ModuleError, ModuleSpec, Scope, Setting, SettingValue, Style, Target,
 };
-pub use proc::{CommandSpec, Program, Runner};
+pub use proc::{check_activation, CommandSpec, Program, Runner};
 pub use revision::{resolve as resolve_source, Resolution, RevisionError, SourceKind};
-pub use switch::{switch_command, switch_preview, Confirmation, SwitchError};
+pub use switch::{switch_preview, SwitchError};
 pub use toolchain::{resolve_toolchain, HmInvocation, Toolchain};
 pub use validation::{validate, ValidationError, ValidationReport};

@@ -58,12 +58,21 @@ mod app;
 mod search;
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use nhs_adapter::Session;
+use nhs_core::edit::snapshot::SnapshotStore;
+use nhs_core::export::{redact, snapshot_export, ExportV1, SnapshotStatus};
+use nhs_core::migration::profile_digest;
+use nhs_core::profile::{Fact, MachineProfileV1, PackageInventory};
 use nhs_core::{detect, resolve_toolchain, EnvView, HmInvocation, Layout, RealFs};
 
 const USAGE: &str = "\
 usage:
   nhs discover [--json] [--home <path>] [--config-home <path>]
+  nhs profile  [--json] [--home <path>] [--config-home <path>]
+  nhs export   [--json] [--home <path>] [--config-home <path>]
+  nhs export   --restore        # refused in this version
   nhs plan     [--json] [--home <path>] [--module <path>] [--state-dir <path>]
                [--packages a,b] [--set <path>=<json>]...
   nhs validate [same flags as plan]
@@ -116,6 +125,8 @@ fn run(args: &[String]) -> Result<app::Exit, app::Failure> {
         "discover" => run_discover(rest)
             .map(|()| app::Exit::Ok)
             .map_err(app::Failure::usage),
+        "profile" => run_profile(rest),
+        "export" => run_export(rest),
         "plan" => app::Options::parse(rest)
             .map_err(app::Failure::usage)
             .and_then(|options| app::run_plan(&options)),
@@ -191,6 +202,169 @@ fn run_discover(args: &[String]) -> Result<(), String> {
     } else {
         print_human(&discovery, &toolchain);
         Ok(())
+    }
+}
+
+fn run_profile(args: &[String]) -> Result<app::Exit, app::Failure> {
+    let options = DiscoverArgs::parse(args).map_err(app::Failure::usage)?;
+    let mut env = EnvView::from_process();
+    if let Some(home) = options.home {
+        env.home = home;
+    }
+    if let Some(config_home) = options.config_home {
+        env.xdg_config_home = Some(config_home);
+    }
+    let state_dir = env.state_home().join("nix-home-studio");
+    let session = Session::with_env(env, state_dir);
+    let profile = session
+        .profile()
+        .map_err(|error| app::Failure::failed(error.to_string()))?;
+    if options.json {
+        let json = profile
+            .to_json()
+            .map_err(|error| app::Failure::failed(error.to_string()))?;
+        println!("{json}");
+    } else {
+        print_profile(&profile);
+    }
+    Ok(app::Exit::Ok)
+}
+
+fn run_export(args: &[String]) -> Result<app::Exit, app::Failure> {
+    if args.iter().any(|arg| arg == "--restore") {
+        return Err(app::Failure::refused(
+            "export --restore is refused; restore needs a separate safety review",
+        ));
+    }
+    let options = DiscoverArgs::parse(args).map_err(app::Failure::usage)?;
+    let mut env = EnvView::from_process();
+    if let Some(home) = options.home {
+        env.home = home;
+    }
+    if let Some(config_home) = options.config_home {
+        env.xdg_config_home = Some(config_home);
+    }
+    let config_root = env.config_home();
+    let state_dir = env.state_home().join("nix-home-studio");
+    let session = Session::with_env(env, state_dir);
+    let profile = session
+        .profile()
+        .map_err(|error| app::Failure::failed(error.to_string()))?;
+    let records = SnapshotStore::on_system(session.state_dir())
+        .list_all()
+        .map_err(|error| app::Failure::failed(format!("snapshot history: {error}")))?;
+    let snapshots = snapshot_export(&records, &config_root)
+        .map_err(|error| app::Failure::failed(format!("snapshot export: {error}")))?;
+    let (machine, snapshots, redaction) = redact(&profile, &snapshots)
+        .map_err(|error| app::Failure::failed(format!("export redaction: {error}")))?;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| app::Failure::failed(format!("system clock: {error}")))?
+        .as_secs();
+    let export = ExportV1::new(created, machine, snapshots, redaction)
+        .map_err(|error| app::Failure::failed(format!("export digest: {error}")))?;
+    let json = export
+        .to_json()
+        .map_err(|error| app::Failure::failed(format!("export JSON: {error}")))?;
+    let checked = ExportV1::decode(&json)
+        .map_err(|error| app::Failure::failed(format!("export self-check: {error}")))?;
+    if !checked.verify_digest() {
+        return Err(app::Failure::failed(
+            "export self-check: digest verification failed",
+        ));
+    }
+    if options.json {
+        println!("{json}");
+    } else {
+        print_export(&checked);
+    }
+    Ok(app::Exit::Ok)
+}
+
+fn print_export(export: &ExportV1) {
+    let machine = export.machine();
+    let status = match export.snapshots().status {
+        SnapshotStatus::Complete => "complete",
+        SnapshotStatus::NoSnapshots => "no_snapshots",
+    };
+    println!("format: {}", export.format());
+    println!("version: {}", export.version());
+    println!("digest: {}", export.digest().as_str());
+    println!("created: {}", export.created_unix_secs());
+    println!("snapshot status: {status}");
+    println!("snapshots: {}", export.snapshots().records.len());
+    println!(
+        "redaction: included {} excluded {} cleared {}",
+        export.redaction().included.len(),
+        export.redaction().excluded.len(),
+        export.redaction().cleared.len()
+    );
+    println!("arch: {}", fact_text(&machine.base().host().arch));
+    println!(
+        "distribution: {}",
+        fact_text(&machine.host_extras().distribution)
+    );
+    println!("user: <cleared>");
+}
+
+fn print_profile(profile: &MachineProfileV1) {
+    let base = profile.base();
+    println!("format: nhs-machine-profile");
+    println!("version: {}", profile.version());
+    println!("os: {}", fact_text(&base.host().os));
+    println!("arch: {}", fact_text(&base.host().arch));
+    println!("user: {}", fact_text(&base.host().user));
+    println!(
+        "distribution: {}",
+        fact_text(&profile.host_extras().distribution)
+    );
+    println!("kernel: {}", fact_text(&profile.host_extras().kernel));
+    println!("nix: {}", fact_text(&base.toolchain().nix.version));
+    println!(
+        "home-manager: {}",
+        fact_text(&base.toolchain().home_manager.version)
+    );
+    println!("packages: {}", package_text(base.packages()));
+    println!(
+        "nix-profile packages: {}",
+        fact_names(profile.nix_profile())
+    );
+    println!(
+        "unknowns: {}",
+        base.unknowns().len() + profile.unknowns().len()
+    );
+    println!(
+        "digest: {}",
+        profile_digest(profile).map_or_else(
+            |_| "unavailable".to_string(),
+            |digest| digest.as_str().to_string(),
+        )
+    );
+}
+
+fn fact_text<T: std::fmt::Debug>(fact: &Fact<T>) -> String {
+    match fact {
+        Fact::Known(value) => format!("{value:?}"),
+        Fact::Absent => "absent".to_string(),
+        Fact::Unknown { code } => format!("unknown({})", code.code()),
+    }
+}
+
+fn fact_names<T>(fact: &Fact<Vec<T>>) -> String {
+    match fact {
+        Fact::Known(items) => format!("{}", items.len()),
+        Fact::Absent => "absent".to_string(),
+        Fact::Unknown { code } => format!("unknown({})", code.code()),
+    }
+}
+
+fn package_text(inventory: &PackageInventory) -> String {
+    match inventory {
+        PackageInventory::Known { packages } => format!("{}", packages.len()),
+        PackageInventory::Absent => "absent".to_string(),
+        PackageInventory::NotApplicable => "not applicable".to_string(),
+        PackageInventory::Invalid { code } => format!("invalid({})", code.code()),
+        PackageInventory::Unknown { code } => format!("unknown({})", code.code()),
     }
 }
 

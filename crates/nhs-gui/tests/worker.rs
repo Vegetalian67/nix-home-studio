@@ -571,3 +571,26 @@ fn a_failed_write_is_rolled_back_and_recorded() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn profile_target_is_a_cancellable_background_job() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture("worker-profile", "#!/bin/sh\nexit 0\n")?;
+    let started = fixture.service.dispatch(Event::MigrationTargetRequested)?;
+    assert_eq!(started.step, "migration");
+    assert_eq!(
+        started.busy.as_ref().map(|busy| busy.kind),
+        Some("profile"),
+        "target profile reads must run on the worker"
+    );
+    assert!(nhs_gui::service::job_is_cancellable("profile"));
+    wait_idle(&fixture.service, Duration::from_secs(30))?;
+    let state = fixture.service.snapshot()?;
+    assert!(state.busy.is_none());
+    let migration = state.migration.ok_or("migration state missing")?;
+    assert_ne!(migration.stage, "target_loading");
+    assert!(
+        migration.target.is_some() || migration.error.is_some(),
+        "the finished job must report either a summary or an error"
+    );
+    Ok(())
+}

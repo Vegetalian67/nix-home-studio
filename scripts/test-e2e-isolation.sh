@@ -502,39 +502,53 @@ expect_fail "invalid timeout is rejected" "between 1 and 3600" case_bad_timeout 
 
 # --- interruption ---------------------------------------------------------
 
-case_signal_runner() {
-    ROOT=$1
-    REAL_HOME=$FAKE_HOME
-    KEEP_E2E=0
-    assign_layout
-    prepare_directories
-    trap 'cleanup $?' EXIT
-    trap 'cleanup 143' TERM
-    helper="$TMP_DIR/sleeper.sh"
-    cat >"$helper" <<'EOF'
+make_root
+ROOT_SIGNAL=$ROOT_TO_USE
+SIGNAL_PID_FILE="$FAKE_HOME/signal.pid"
+SIGNAL_RUNNER="$ROOT_SIGNAL/signal-runner.sh"
+RUNNER_PID_FILE="$ROOT_SIGNAL/signal-runner.pid"
+cat >"$SIGNAL_RUNNER" <<'EOF'
+#!/bin/sh
+ROOT=$1
+SIGNAL_PID_FILE=$2
+REAL_HOME=$3
+LIB=$4
+RUNNER_PID_FILE=$5
+NHS_E2E_LIB_ONLY=1
+export NHS_E2E_LIB_ONLY
+. "$LIB"
+ROOT=$1
+REAL_HOME=$3
+KILL_GRACE=1
+echo "$$" >"$RUNNER_PID_FILE"
+trap 'cleanup $?' EXIT
+trap 'cleanup 143' TERM
+KEEP_E2E=0
+assign_layout
+prepare_directories
+helper="$TMP_DIR/sleeper.sh"
+cat >"$helper" <<'SLEEPER'
 #!/bin/sh
 trap '' TERM
 sleep 300 &
 echo "$!" >"$1"
 while :; do sleep 1; done
+SLEEPER
+chmod 700 "$helper"
+run_with_timeout "$TMP_DIR/signal.log" 300 sh "$helper" "$SIGNAL_PID_FILE"
 EOF
-    chmod 700 "$helper"
-    run_with_timeout "$TMP_DIR/signal.log" 300 sh "$helper" "$2"
-}
-
-make_root
-ROOT_SIGNAL=$ROOT_TO_USE
-SIGNAL_PID_FILE="$FAKE_HOME/signal.pid"
-rm -f "$SIGNAL_PID_FILE"
-( case_signal_runner "$ROOT_SIGNAL" "$SIGNAL_PID_FILE" ) &
+chmod 700 "$SIGNAL_RUNNER"
+rm -f "$SIGNAL_PID_FILE" "$RUNNER_PID_FILE"
+sh "$SIGNAL_RUNNER" "$ROOT_SIGNAL" "$SIGNAL_PID_FILE" "$FAKE_HOME" "$LIB"     "$RUNNER_PID_FILE" &
 runner=$!
 attempt=0
-while [ ! -s "$SIGNAL_PID_FILE" ] && [ "$attempt" -lt 50 ]; do
+while { [ ! -s "$SIGNAL_PID_FILE" ] || [ ! -s "$RUNNER_PID_FILE" ]; } && [ "$attempt" -lt 50 ]; do
     sleep 0.1
     attempt=$((attempt + 1))
 done
 sleep 0.2
-kill -TERM "$runner" 2>/dev/null || true
+runner_pid=$(cat "$RUNNER_PID_FILE" 2>/dev/null || true)
+kill -TERM "$runner_pid" 2>/dev/null || true
 wait "$runner"
 signal_status=$?
 if [ "$signal_status" = 143 ]; then
@@ -542,12 +556,22 @@ if [ "$signal_status" = 143 ]; then
 else
     bad "SIGTERM exited with status $signal_status"
 fi
+attempt=0
+while [ -e "$ROOT_SIGNAL" ] && [ "$attempt" -lt 50 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+done
 if [ ! -e "$ROOT_SIGNAL" ]; then
     ok "SIGTERM removes the sandbox"
 else
     bad "SIGTERM left the sandbox"
 fi
 signal_pid=$(cat "$SIGNAL_PID_FILE" 2>/dev/null || true)
+attempt=0
+while [ -n "$signal_pid" ] && kill -0 "$signal_pid" 2>/dev/null && [ "$attempt" -lt 50 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+done
 if [ -n "$signal_pid" ] && ! kill -0 "$signal_pid" 2>/dev/null; then
     ok "SIGTERM stops the whole process group"
 else

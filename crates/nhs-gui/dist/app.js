@@ -8,12 +8,12 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const STATE_VERSION = 8;
+const STATE_VERSION = 9;
 
 // What this build of the window can draw. The backend advertises every capability
 // it implements (catalog, plan, validate, apply); a screen is only reachable once
 // its rendering exists, so the two facts are kept apart on purpose.
-const RENDERED = new Set(["discover", "catalog", "plan", "validation", "confirm", "log", "history", "flake", "doctor"]);
+const RENDERED = new Set(["discover", "catalog", "plan", "validation", "confirm", "log", "history", "flake", "doctor", "migration"]);
 
 const STEPS = [
   { id: "discover", key: "nav_discover", capability: null },
@@ -25,10 +25,12 @@ const STEPS = [
   { id: "history", key: "nav_history", capability: "catalog" },
   { id: "flake", key: "nav_flake", capability: "flake" },
   { id: "doctor", key: "nav_doctor", capability: "doctor" },
+  { id: "migration", key: "nav_migration", capability: "migration" },
 ];
 
 let last = null;
 let busy = false;
+let migrationSourcePath = "";
 
 function el(tag, props = {}, children = []) {
   const node = document.createElement(tag);
@@ -259,6 +261,7 @@ function render(state) {
     flake: state.flake || null,
     doctor: state.doctor || null,
     doctor_fix: state.doctor_fix || null,
+    migration: state.migration || null,
   };
 
   const previous = captureFocus();
@@ -474,6 +477,9 @@ function renderContent(state, panel) {
       return;
     case "doctor":
       renderDoctor(state, panel);
+      return;
+    case "migration":
+      renderMigration(state, panel);
       return;
     default:
       renderDiscover(state, panel);
@@ -1361,6 +1367,301 @@ function renderDoctor(state, panel) {
   }
 }
 
+function migrationStatusKey(status) {
+  return `migration_status_${status || "indeterminate"}`;
+}
+
+function migrationStatusText(status) {
+  return translated(migrationStatusKey(status), status || "indeterminate");
+}
+
+function migrationStatusClass(status) {
+  if (status === "compatible") return "notice ok";
+  if (status === "incompatible") return "notice error";
+  return "notice warn";
+}
+
+function migrationFact(value) {
+  return value === null || value === undefined || value === ""
+    ? t("migration_unknown_value")
+    : value;
+}
+
+function renderMigrationProfile(title, profile) {
+  if (!profile) return el("p", { className: "muted", textContent: t("migration_profile_missing") });
+  const table = el("table", { className: "hits", "aria-label": title }, [
+    el("tbody", {}, [
+      factRow(t("migration_profile_format"), el("span", {
+        textContent: t("migration_profile_format_value", {
+          format: profile.format,
+          version: profile.version,
+        }),
+      })),
+      factRow(t("migration_profile_arch"), el("span", { textContent: migrationFact(profile.arch) })),
+      factRow(t("migration_profile_distribution"), el("span", { textContent: migrationFact(profile.distribution) })),
+      factRow(t("migration_profile_nix"), el("span", { textContent: migrationFact(profile.nix_version) })),
+      factRow(t("migration_profile_hm"), el("span", { textContent: migrationFact(profile.home_manager_version) })),
+      factRow(t("migration_profile_packages"), el("span", { textContent: String(profile.packages) })),
+      factRow(t("migration_profile_nix_profile_packages"), el("span", { textContent: String(profile.nix_profile_packages) })),
+      factRow(t("migration_profile_unknowns"), el("span", { textContent: String(profile.unknowns) })),
+      factRow(
+        t("migration_profile_digest"),
+        el("span", {
+          textContent: profile.digest_available
+            ? t("migration_profile_digest_available")
+            : t("migration_profile_digest_unavailable"),
+        }),
+      ),
+    ]),
+  ]);
+  return table;
+}
+
+function renderMigrationComparison(comparison) {
+  const box = el("div", { className: migrationStatusClass(comparison.overall) }, [
+    el("h3", { textContent: t("migration_overall") }),
+    el("p", { textContent: migrationStatusText(comparison.overall) }),
+  ]);
+  box.setAttribute("data-migration-overall", comparison.overall || "indeterminate");
+  const table = el("table", { className: "hits", "aria-label": t("migration_dimensions") }, [
+    el("thead", {}, [
+      el("tr", {}, [
+        el("th", { textContent: t("migration_dimension"), scope: "col" }),
+        el("th", { textContent: t("migration_status"), scope: "col" }),
+        el("th", { textContent: t("migration_reason"), scope: "col" }),
+      ]),
+    ]),
+  ]);
+  const body = el("tbody");
+  for (const dimension of comparison.dimensions || []) {
+    const row = el("tr", {}, [
+      el("td", { textContent: translated(`migration_dim_${dimension.dimension}`, dimension.dimension) }),
+      el("td", { textContent: migrationStatusText(dimension.status) }),
+      el("td", { className: "path", textContent: dimension.reason_code || "" }),
+    ]);
+    row.setAttribute("data-migration-dimension", dimension.dimension);
+    body.append(row);
+  }
+  table.append(body);
+  const kernel = comparison.kernel;
+  const kernelText = kernel
+    ? t("migration_kernel_line", {
+        source: migrationFact(kernel.source && kernel.source.state === "known" ? kernel.source.value : null),
+        target: migrationFact(kernel.target && kernel.target.state === "known" ? kernel.target.value : null),
+        info: kernel.info_only ? t("migration_info_only") : "",
+      })
+    : t("migration_kernel_missing");
+  const parts = [box, table, el("p", { className: "muted", textContent: kernelText })];
+  const unknowns = Array.isArray(comparison.unknowns) ? comparison.unknowns : [];
+  if (unknowns.length > 0) {
+    parts.push(el("h3", { textContent: t("migration_unknowns") }));
+    const list = el("ul", { className: "notices" });
+    for (const unknown of unknowns) {
+      list.append(
+        el("li", {
+          textContent: t("migration_unknown_line", {
+            code: unknown.code,
+            scope: unknown.role ? `${unknown.scope} (${unknown.role})` : unknown.scope,
+          }),
+        }),
+      );
+    }
+    parts.push(list);
+  }
+  return parts;
+}
+
+function renderMigrationPlan(state, plan) {
+  const valid = plan.digest_valid === true;
+  const box = el("div", { className: valid ? "notice ok" : "notice error" }, [
+    el("h3", { textContent: t("migration_plan_heading") }),
+    el("p", {
+      textContent: valid ? t("migration_plan_digest_valid") : t("migration_plan_digest_invalid"),
+    }),
+  ]);
+  box.setAttribute("data-migration-digest", valid ? "valid" : "invalid");
+  if (plan.refused) {
+    box.append(el("p", { textContent: t("migration_plan_refused") }));
+  }
+  const parts = [box];
+  if (plan.digest) parts.push(el("p", { className: "path", textContent: plan.digest }));
+
+  const steps = Array.isArray(plan.steps) ? plan.steps : [];
+  if (steps.length === 0) {
+    parts.push(el("p", { className: "muted", textContent: t("migration_no_steps") }));
+    return parts;
+  }
+  parts.push(el("h3", { textContent: t("migration_steps") }));
+  const table = el("table", { className: "hits", "aria-label": t("migration_steps") }, [
+    el("thead", {}, [
+      el("tr", {}, [
+        el("th", { textContent: t("migration_step_decline"), scope: "col" }),
+        el("th", { textContent: t("migration_step_id"), scope: "col" }),
+        el("th", { textContent: t("migration_step_kind"), scope: "col" }),
+        el("th", { textContent: t("migration_step_depends_on"), scope: "col" }),
+        el("th", { textContent: t("migration_status"), scope: "col" }),
+        el("th", { textContent: t("migration_reason"), scope: "col" }),
+      ]),
+    ]),
+  ]);
+  const body = el("tbody");
+  const rows = [];
+  for (const step of steps) {
+    const proposed = step.status === "proposed";
+    const declined = step.status === "declined";
+    const checkbox = focusKey(
+      el("input", {
+        type: "checkbox",
+        checked: declined,
+        disabled: !valid || !!state.busy || !proposed,
+        id: `migration-step-${step.id}`,
+      }),
+      `migration-step:${step.id}`,
+    );
+    checkbox.addEventListener("change", () => {
+      const ids = rows
+        .map((row) => row.input)
+        .filter((input) => input.checked && !input.disabled)
+        .map((input) => input.dataset.stepId);
+      if (ids.length > 0) dispatch({ kind: "migration_decline", ids });
+    });
+    checkbox.dataset.stepId = step.id;
+    rows.push({ input: checkbox, id: step.id });
+    const dependsOn = Array.isArray(step.depends_on) ? step.depends_on.join(", ") : "";
+    const dependsCell = el("td", {
+      className: "path",
+      textContent: dependsOn || "—",
+    });
+    dependsCell.setAttribute("data-migration-step-depends-on", dependsOn);
+    const row = el("tr", {}, [
+      el("td", {}, [checkbox, el("label", { htmlFor: checkbox.id, textContent: t("migration_step_decline") })]),
+      el("td", { className: "path", textContent: step.id }),
+      el("td", { textContent: translated(`migration_step_kind_${step.kind}`, step.kind) }),
+      dependsCell,
+      el("td", { textContent: translated(`migration_step_status_${step.status}`, step.status) }),
+      el("td", { className: "path", textContent: step.reason_code || "" }),
+    ]);
+    row.setAttribute("data-migration-step-id", step.id);
+    body.append(row);
+  }
+  table.append(body);
+  parts.push(table);
+  parts.push(el("p", { className: "muted", textContent: t("migration_decline_hint") }));
+
+  const unknowns = Array.isArray(plan.unknowns) ? plan.unknowns : [];
+  if (unknowns.length > 0) {
+    parts.push(el("h3", { textContent: t("migration_plan_unknowns") }));
+    const list = el("ul", { className: "notices" });
+    for (const unknown of unknowns) {
+      list.append(el("li", { textContent: t("migration_unknown_line", { code: unknown.code, scope: unknown.scope }) }));
+    }
+    parts.push(list);
+  }
+  return parts;
+}
+
+function renderMigration(state, panel) {
+  panel.append(el("h2", { textContent: t("migration_heading") }));
+  panel.append(el("p", { className: "muted", textContent: t("migration_boundary") }));
+  if (!state.capabilities || !state.capabilities.migration) {
+    panel.append(el("p", { className: "muted", textContent: t("migration_unavailable") }));
+    return;
+  }
+  const migration = state.migration;
+  const stage = migration ? migration.stage : "idle";
+  panel.append(el("p", { className: "muted", textContent: translated(`migration_stage_${stage}`, stage) }));
+  if (migration && migration.error) {
+    panel.append(el("p", { className: "notice error", textContent: migration.error }));
+  }
+
+  panel.append(el("h3", { textContent: t("migration_target") }));
+  panel.append(
+    focusKey(
+      el("button", {
+        className: "action",
+        type: "button",
+        textContent: t("migration_target_load"),
+        disabled: !!state.busy,
+        onclick: () => dispatch({ kind: "migration_target" }),
+      }),
+      "migration-target",
+    ),
+  );
+  const target = migration && migration.target;
+  panel.append(target ? renderMigrationProfile(t("migration_target"), target) : el("p", { className: "muted", textContent: t("migration_target_missing") }));
+
+  panel.append(el("h3", { textContent: t("migration_source") }));
+  const sourceInput = focusKey(
+    el("input", {
+      type: "text",
+      value: migrationSourcePath,
+      placeholder: t("migration_source_path"),
+      "aria-label": t("migration_source_path"),
+    }),
+    "migration-source-path",
+  );
+  const sourceButton = focusKey(
+    el("button", {
+      className: "action",
+      type: "button",
+      textContent: t("migration_source_load"),
+      disabled: !!state.busy || migrationSourcePath.trim() === "",
+      onclick: () => dispatch({ kind: "migration_source", path: migrationSourcePath.trim() }),
+    }),
+    "migration-source",
+  );
+  sourceInput.addEventListener("input", () => {
+    migrationSourcePath = sourceInput.value;
+    sourceButton.disabled = !!state.busy || migrationSourcePath.trim() === "";
+  });
+  sourceInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !sourceButton.disabled) {
+      dispatch({ kind: "migration_source", path: migrationSourcePath.trim() });
+    }
+  });
+  panel.append(el("div", { className: "row" }, [sourceInput, sourceButton]));
+  const source = migration && migration.source;
+  panel.append(source ? renderMigrationProfile(t("migration_source"), source) : el("p", { className: "muted", textContent: t("migration_source_missing") }));
+
+  const compare = focusKey(
+    el("button", {
+      className: "action",
+      type: "button",
+      textContent: t("migration_compare"),
+      disabled: !!state.busy || !target || !source,
+      onclick: () => dispatch({ kind: "migration_compare" }),
+    }),
+    "migration-compare",
+  );
+  panel.append(compare);
+
+  const comparison = migration && migration.comparison;
+  if (!comparison) {
+    panel.append(el("p", { className: "muted", textContent: t("migration_no_comparison") }));
+    return;
+  }
+  panel.append(el("h3", { textContent: t("migration_comparison") }));
+  panel.append(...renderMigrationComparison(comparison));
+
+  const planButton = focusKey(
+    el("button", {
+      className: "action",
+      type: "button",
+      textContent: t("migration_plan"),
+      disabled: !!state.busy,
+      onclick: () => dispatch({ kind: "migration_plan" }),
+    }),
+    "migration-plan",
+  );
+  panel.append(planButton);
+
+  if (!migration.plan) {
+    panel.append(el("p", { className: "muted", textContent: t("migration_no_plan") }));
+    return;
+  }
+  panel.append(...renderMigrationPlan(state, migration.plan));
+}
+
 function renderFlake(state, panel) {
   panel.append(el("h2", { textContent: t("flake_heading") }));
   if (!state.capabilities || !state.capabilities.flake) {
@@ -1544,7 +1845,11 @@ function renderHistory(state, panel) {
           el("td", { className: "path nowrap", textContent: generation.link }),
           el("td", { className: "path nowrap", textContent: generation.target || "—" }),
           el("td", {
-            textContent: generation.current ? t("history_current_yes") : t("history_current_no"),
+            textContent: generation.current
+              ? generation.current_source === "fallback-highest"
+                ? t("history_current_inferred")
+                : t("history_current_yes")
+              : t("history_current_no"),
           }),
         ]),
       );
@@ -1554,6 +1859,7 @@ function renderHistory(state, panel) {
   }
 
   if (history.cross_check) {
+    const reason = history.cross_check.reason || t("history_cross_check_unknown");
     if (history.cross_check.state === "agree") {
       panel.append(
         el("p", {
@@ -1564,50 +1870,73 @@ function renderHistory(state, panel) {
           }),
         }),
       );
+    } else if (history.cross_check.state === "disagree") {
+      panel.append(
+        el("p", {
+          className: "muted",
+          textContent: t("history_cross_check_disagree", { reason }),
+        }),
+      );
+    } else if (history.cross_check.state === "indeterminate") {
+      panel.append(
+        el("p", {
+          className: "muted",
+          textContent: t("history_cross_check_indeterminate", { reason }),
+        }),
+      );
     } else {
       panel.append(
         el("p", {
           className: "muted",
-          textContent: t("history_cross_check_unavailable", {
-            reason: history.cross_check.reason || t("history_cross_check_unknown"),
-          }),
+          textContent: t("history_cross_check_unavailable", { reason }),
         }),
       );
     }
   }
 
-  panel.append(
-    el("h3", {
-      textContent: t("history_snapshots_count", { n: history.snapshots.length }),
-    }),
-  );
-  if (history.snapshots.length === 0) {
-    panel.append(el("p", { className: "muted", textContent: t("history_no_snapshots") }));
+  if (history.snapshots_error) {
+    panel.append(
+      el("h3", { textContent: t("history_snapshots_unavailable") }),
+      el("p", {
+        className: "notice error",
+        role: "alert",
+        textContent: t("history_snapshots_error", { reason: history.snapshots_error }),
+      }),
+    );
   } else {
-    const table = el("table", {
-      className: "hits",
-      "aria-label": t("history_snapshots"),
-    }, [
-      el("thead", {}, [
-        el("tr", {}, [
-          el("th", { textContent: t("history_col_id"), scope: "col" }),
-          el("th", { textContent: t("history_col_outcome"), scope: "col" }),
-          el("th", { textContent: t("history_col_files"), scope: "col" }),
+    panel.append(
+      el("h3", {
+        textContent: t("history_snapshots_count", { n: history.snapshots.length }),
+      }),
+    );
+    if (history.snapshots.length === 0) {
+      panel.append(el("p", { className: "muted", textContent: t("history_no_snapshots") }));
+    } else {
+      const table = el("table", {
+        className: "hits",
+        "aria-label": t("history_snapshots"),
+      }, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { textContent: t("history_col_id"), scope: "col" }),
+            el("th", { textContent: t("history_col_outcome"), scope: "col" }),
+            el("th", { textContent: t("history_col_files"), scope: "col" }),
+          ]),
         ]),
-      ]),
-    ]);
-    const body = el("tbody");
-    for (const snapshot of history.snapshots) {
-      body.append(
-        el("tr", {}, [
-          el("td", { className: "path nowrap", textContent: snapshot.id }),
-          el("td", { textContent: snapshot.outcome }),
-          el("td", { textContent: String(snapshot.files) }),
-        ]),
-      );
+      ]);
+      const body = el("tbody");
+      for (const snapshot of history.snapshots) {
+        body.append(
+          el("tr", {}, [
+            el("td", { className: "path nowrap", textContent: snapshot.id }),
+            el("td", { textContent: snapshot.outcome }),
+            el("td", { textContent: String(snapshot.files) }),
+          ]),
+        );
+      }
+      table.append(body);
+      panel.append(table);
     }
-    table.append(body);
-    panel.append(table);
   }
 }
 

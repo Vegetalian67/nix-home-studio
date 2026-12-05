@@ -27,10 +27,15 @@ pub use notice::{conflict_notices, notice_for, Notice, NoticeCode};
 use std::path::PathBuf;
 
 use nhs_core::catalog::{Catalog, Filters};
-use nhs_core::discovery::{Discovery, Layout};
+pub use nhs_core::discovery::GenerationCrossCheck;
+use nhs_core::discovery::{CurrentSource, Discovery, Layout};
 use nhs_core::doctor::{self, DoctorReport, DoctorRoot, DoctorState};
 use nhs_core::edit::Plan;
 use nhs_core::flake::FlakeSnapshot;
+use nhs_core::machine_profile::MachineProfileV1;
+use nhs_core::migration::{
+    compare, plan, with_declined, ComparisonV1, MigrationPlanV1, ProfileInput, Role, StepId,
+};
 use nhs_core::validation::ValidationReport;
 use nhs_core::Sha256;
 use nhs_core::{Inventory, Setting};
@@ -50,6 +55,49 @@ pub enum Step {
     History,
     Flake,
     Doctor,
+    Migration,
+}
+
+/// GUI-level migration stage. The plan itself is data; no stage executes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MigrationStage {
+    #[default]
+    Idle,
+    TargetLoading,
+    TargetLoaded,
+    SourceLoading,
+    SourceLoaded,
+    Compared,
+    Planned,
+    Failed,
+}
+
+impl MigrationStage {
+    #[must_use]
+    pub fn state_code(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::TargetLoading => "target_loading",
+            Self::TargetLoaded => "target_loaded",
+            Self::SourceLoading => "source_loading",
+            Self::SourceLoaded => "source_loaded",
+            Self::Compared => "compared",
+            Self::Planned => "planned",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Read-only M11 migration state. Raw profiles stay in the app; the bridge
+/// projects summaries and plan decision data only.
+#[derive(Debug, Clone, Default)]
+pub struct MigrationState {
+    pub target: Option<MachineProfileV1>,
+    pub source: Option<MachineProfileV1>,
+    pub comparison: Option<ComparisonV1>,
+    pub plan: Option<MigrationPlanV1>,
+    pub stage: MigrationStage,
+    pub error: Option<String>,
 }
 
 /// What the Doctor page is showing. This is the GUI-level state, distinct from
@@ -92,6 +140,34 @@ impl DoctorStatus {
             Self::OutputTruncated => "output_truncated",
             Self::BudgetExhausted => "budget_exhausted",
             Self::FormatError => "format_error",
+        }
+    }
+}
+
+/// Stable reasons a reviewed Doctor format fix could fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorFixFailure {
+    SystemRootNotSupported,
+    NoConfigRoot,
+    FormatError,
+    StaleCandidate,
+    ValidationUnavailable,
+    ValidationError,
+    WorkerStartFailed,
+}
+
+impl DoctorFixFailure {
+    /// Historical wire/UI strings; keep these byte-for-byte stable.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemRootNotSupported => "system_root_not_supported",
+            Self::NoConfigRoot => "no_config_root",
+            Self::FormatError => "format_error",
+            Self::StaleCandidate => "stale_candidate",
+            Self::ValidationUnavailable => "validation_unavailable",
+            Self::ValidationError => "validation_error",
+            Self::WorkerStartFailed => "worker_start_failed",
         }
     }
 }
@@ -275,6 +351,10 @@ pub enum Intent {
     LoadHistory,
     /// Read the two root flake files and parse them statically.
     LoadFlake { attempt: u64 },
+    /// Read this machine's M10 profile.
+    LoadTargetProfile,
+    /// Read a user-selected `MachineProfileV1` JSON file.
+    LoadSourceProfile { path: PathBuf },
     /// Run one bounded, read-only Doctor pass over the already-approved user
     /// root. The adapter never re-detects or scans a system root.
     LoadDoctor { attempt: u64, root: PathBuf },
@@ -451,23 +531,8 @@ pub struct GenerationSummary {
     pub target: Option<PathBuf>,
     /// The generation the `home-manager` profile currently points at.
     pub current: bool,
-}
-
-/// What the approved `home-manager generations` read reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GenerationCrossCheck {
-    /// The engine and the profile links agree on ids and the current marker.
-    Agree { ids: Vec<u32>, current: Option<u32> },
-    /// The engine was missing, failed, timed out, or could not be parsed.
-    Unavailable { reason: String },
-}
-
-impl Default for GenerationCrossCheck {
-    fn default() -> Self {
-        Self::Unavailable {
-            reason: "engine output unavailable".to_string(),
-        }
-    }
+    /// Whether `current` came from the profile symlink or the highest-id fallback.
+    pub current_source: CurrentSource,
 }
 
 /// One past edit snapshot, read-only.
@@ -484,6 +549,8 @@ pub struct SnapshotSummary {
 pub struct HistoryView {
     pub generations: Vec<GenerationSummary>,
     pub snapshots: Vec<SnapshotSummary>,
+    /// Non-empty when the snapshot directory/records could not be read fully.
+    pub snapshots_error: Option<String>,
     /// Result of the single approved read-only `home-manager generations` call.
     pub cross_check: GenerationCrossCheck,
 }
@@ -505,6 +572,12 @@ impl HistoryView {
     #[must_use]
     pub fn read_only_code(&self) -> &'static str {
         "history_read_only"
+    }
+
+    /// True only when the snapshot list is known to be complete.
+    #[must_use]
+    pub fn snapshots_complete(&self) -> bool {
+        self.snapshots_error.is_none()
     }
 }
 
@@ -644,6 +717,7 @@ pub struct App {
     doctor_attempt: u64,
     doctor_error: Option<String>,
     doctor_fix: DoctorFix,
+    migration: MigrationState,
 }
 
 impl Default for App {
@@ -685,6 +759,7 @@ impl App {
             doctor_attempt: 0,
             doctor_error: None,
             doctor_fix: DoctorFix::default(),
+            migration: MigrationState::default(),
         }
     }
 
@@ -887,6 +962,11 @@ impl App {
     #[must_use]
     pub fn doctor_fix(&self) -> &DoctorFix {
         &self.doctor_fix
+    }
+
+    #[must_use]
+    pub fn migration(&self) -> &MigrationState {
+        &self.migration
     }
 
     #[must_use]
@@ -1454,11 +1534,13 @@ impl App {
             Event::HistoryLoaded {
                 generations,
                 snapshots,
+                snapshots_error,
                 cross_check,
             } => {
                 self.history = Some(HistoryView {
                     generations,
                     snapshots,
+                    snapshots_error,
                     cross_check,
                 });
                 self.step = Step::History;
@@ -1587,13 +1669,15 @@ impl App {
                 self.doctor_fix.validation = None;
                 self.doctor_fix.reviewed = false;
                 self.doctor_fix.error = Some(if detail.is_empty() {
-                    code.clone()
+                    code.as_str().to_string()
                 } else {
-                    format!("{code}: {detail}")
+                    format!("{}: {detail}", code.as_str())
                 });
-                self.doctor_fix.state = match code.as_str() {
-                    "stale_candidate" => DoctorFixState::Stale,
-                    "validation_unavailable" => DoctorFixState::ValidationUnavailable,
+                self.doctor_fix.state = match code {
+                    DoctorFixFailure::StaleCandidate => DoctorFixState::Stale,
+                    DoctorFixFailure::ValidationUnavailable => {
+                        DoctorFixState::ValidationUnavailable
+                    }
                     _ => DoctorFixState::Failed,
                 };
                 Response::none()
@@ -1662,6 +1746,199 @@ impl App {
                     ApplyResult::Failed { message } => {
                         self.doctor_fix.state = DoctorFixState::Failed;
                         self.doctor_fix.error = Some(message);
+                    }
+                }
+                Response::none()
+            }
+            Event::MigrationTargetRequested => {
+                self.step = Step::Migration;
+                self.migration = MigrationState {
+                    stage: MigrationStage::TargetLoading,
+                    ..MigrationState::default()
+                };
+                Response::intent(Intent::LoadTargetProfile)
+            }
+            Event::MigrationTargetLoaded { result } => {
+                self.step = Step::Migration;
+                match result {
+                    Ok(profile) => {
+                        self.migration.target = Some(profile);
+                        self.migration.stage = MigrationStage::TargetLoaded;
+                        self.migration.error = None;
+                    }
+                    Err(error) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error = Some(error);
+                    }
+                }
+                self.migration.comparison = None;
+                self.migration.plan = None;
+                Response::none()
+            }
+            Event::MigrationSourceRequested { path } => {
+                self.step = Step::Migration;
+                self.migration.stage = MigrationStage::SourceLoading;
+                self.migration.source = None;
+                self.migration.comparison = None;
+                self.migration.plan = None;
+                self.migration.error = None;
+                Response::intent(Intent::LoadSourceProfile { path })
+            }
+            Event::MigrationSourceLoaded { result } => {
+                self.step = Step::Migration;
+                match result {
+                    Ok(profile) => {
+                        self.migration.source = Some(profile);
+                        self.migration.stage = MigrationStage::SourceLoaded;
+                        self.migration.error = None;
+                    }
+                    Err(error) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error = Some(error);
+                    }
+                }
+                self.migration.comparison = None;
+                self.migration.plan = None;
+                Response::none()
+            }
+            Event::MigrationCompareRequested => {
+                self.step = Step::Migration;
+                let (Some(target), Some(source)) = (
+                    self.migration.target.as_ref(),
+                    self.migration.source.as_ref(),
+                ) else {
+                    self.migration.stage = MigrationStage::Failed;
+                    self.migration.error = Some("target and source profiles are required".into());
+                    return Response::none();
+                };
+                let target_input = ProfileInput {
+                    role: Role::Target,
+                    label: "target".to_string(),
+                    profile: target,
+                };
+                let source_input = ProfileInput {
+                    role: Role::Source,
+                    label: "source".to_string(),
+                    profile: source,
+                };
+                self.migration.comparison = Some(compare(&source_input, &target_input));
+                self.migration.plan = None;
+                self.migration.stage = MigrationStage::Compared;
+                self.migration.error = None;
+                Response::none()
+            }
+            Event::MigrationPlanRequested => {
+                self.step = Step::Migration;
+                let (Some(target), Some(source)) = (
+                    self.migration.target.as_ref(),
+                    self.migration.source.as_ref(),
+                ) else {
+                    self.migration.stage = MigrationStage::Failed;
+                    self.migration.error = Some("target and source profiles are required".into());
+                    return Response::none();
+                };
+                if self.migration.comparison.is_none() {
+                    self.migration.stage = MigrationStage::Failed;
+                    self.migration.error = Some("compare the profiles before planning".into());
+                    return Response::none();
+                }
+                let source_input = ProfileInput {
+                    role: Role::Source,
+                    label: "source".to_string(),
+                    profile: source,
+                };
+                let target_input = ProfileInput {
+                    role: Role::Target,
+                    label: "target".to_string(),
+                    profile: target,
+                };
+                match plan(&source_input, &target_input) {
+                    Ok(plan) if plan.verify_digest() => {
+                        self.migration.plan = Some(plan);
+                        self.migration.stage = MigrationStage::Planned;
+                        self.migration.error = None;
+                    }
+                    Ok(_) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error =
+                            Some("migration plan digest verification failed".into());
+                    }
+                    Err(error) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error = Some(error.to_string());
+                    }
+                }
+                Response::none()
+            }
+            Event::MigrationStepsDeclineRequested { ids } => {
+                self.step = Step::Migration;
+                let Some(current) = self.migration.plan.take() else {
+                    self.migration.stage = MigrationStage::Failed;
+                    self.migration.error = Some("no migration plan to decline".into());
+                    return Response::none();
+                };
+                if !current.verify_digest() {
+                    self.migration.plan = Some(current);
+                    self.migration.stage = MigrationStage::Failed;
+                    self.migration.error = Some("migration plan digest verification failed".into());
+                    return Response::none();
+                }
+                let mut unique: Vec<String> = Vec::new();
+                for id in ids {
+                    if !unique.contains(&id) {
+                        unique.push(id);
+                    }
+                }
+                let mut step_ids = Vec::with_capacity(unique.len());
+                for id in &unique {
+                    let Some(step) = current.steps().iter().find(|step| step.id().as_str() == id)
+                    else {
+                        self.migration.plan = Some(current);
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error = Some(format!("unknown migration step id: {id}"));
+                        return Response::none();
+                    };
+                    step_ids.push(step.id().clone());
+                }
+                match with_declined(current, &step_ids) {
+                    Ok(plan) if plan.verify_digest() => {
+                        self.migration.plan = Some(plan);
+                        self.migration.stage = MigrationStage::Planned;
+                        self.migration.error = None;
+                    }
+                    Ok(_) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error =
+                            Some("migration plan digest verification failed".into());
+                    }
+                    Err(error) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error = Some(error.to_string());
+                    }
+                }
+                Response::none()
+            }
+            Event::MigrationStepsDeclined { ids } => {
+                self.step = Step::Migration;
+                let Some(current) = self.migration.plan.take() else {
+                    self.migration.stage = MigrationStage::Failed;
+                    self.migration.error = Some("no migration plan to decline".into());
+                    return Response::none();
+                };
+                match with_declined(current, &ids) {
+                    Ok(plan) if plan.verify_digest() => {
+                        self.migration.plan = Some(plan);
+                        self.migration.stage = MigrationStage::Planned;
+                        self.migration.error = None;
+                    }
+                    Ok(_) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error =
+                            Some("migration plan digest verification failed".into());
+                    }
+                    Err(error) => {
+                        self.migration.stage = MigrationStage::Failed;
+                        self.migration.error = Some(error.to_string());
                     }
                 }
                 Response::none()
@@ -1918,7 +2195,7 @@ pub enum Event {
     },
     DoctorFixFailed {
         attempt: u64,
-        code: String,
+        code: DoctorFixFailure,
         detail: String,
     },
     DoctorFixReviewed,
@@ -1935,7 +2212,26 @@ pub enum Event {
     HistoryLoaded {
         generations: Vec<GenerationSummary>,
         snapshots: Vec<SnapshotSummary>,
+        snapshots_error: Option<String>,
         cross_check: GenerationCrossCheck,
+    },
+    MigrationTargetRequested,
+    MigrationTargetLoaded {
+        result: Result<MachineProfileV1, String>,
+    },
+    MigrationSourceRequested {
+        path: PathBuf,
+    },
+    MigrationSourceLoaded {
+        result: Result<MachineProfileV1, String>,
+    },
+    MigrationCompareRequested,
+    MigrationPlanRequested,
+    MigrationStepsDeclineRequested {
+        ids: Vec<String>,
+    },
+    MigrationStepsDeclined {
+        ids: Vec<StepId>,
     },
     StepRequested(Step),
 }

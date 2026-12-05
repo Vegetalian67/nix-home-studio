@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nhs_app::{App, Event, Step};
+use nhs_core::machine_profile::{DistributionInfo, HostExtras, MachineProfileV1};
+use nhs_core::profile::{
+    ConfigProfile, Fact, HostProfile, PackageInventory, Presence, ProfileUnknownCode, ProfileV1,
+    ToolInvocation, ToolProfile, ToolchainProfile,
+};
 use nhs_core::EnvView;
 use nhs_gui::bridge::{event_from_json, state_of, DoctorFixView, NoticeView, STATE_VERSION};
 use nhs_gui::service::Service;
@@ -90,6 +95,8 @@ fn state_has_a_version_and_no_capabilities_yet() -> Result<(), Box<dyn Error>> {
     assert_eq!(field(&["switch", "available"]), json!(false));
     assert_eq!(field(&["capabilities", "flake"]), json!(false));
     assert_eq!(field(&["capabilities", "doctor"]), json!(false));
+    assert_eq!(field(&["capabilities", "migration"]), json!(true));
+    assert_eq!(field(&["migration"]), Value::Null);
     assert_eq!(field(&["flake"]), Value::Null);
     assert_eq!(field(&["doctor", "state"]), json!("idle"));
     assert_eq!(field(&["doctor", "report"]), Value::Null);
@@ -128,6 +135,34 @@ fn known_events_parse_and_unknown_ones_do_not() -> Result<(), Box<dyn Error>> {
         event_from_json(&json!({ "kind": "step", "step": "doctor" })),
         Ok(Event::StepRequested(Step::Doctor))
     ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "step", "step": "migration" })),
+        Ok(Event::StepRequested(Step::Migration))
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "migration_target" })),
+        Ok(Event::MigrationTargetRequested)
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "migration_source", "path": "/tmp/source.json" })),
+        Ok(Event::MigrationSourceRequested { .. })
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "migration_compare" })),
+        Ok(Event::MigrationCompareRequested)
+    ));
+    assert!(matches!(
+        event_from_json(&json!({ "kind": "migration_plan" })),
+        Ok(Event::MigrationPlanRequested)
+    ));
+    assert!(matches!(
+        event_from_json(
+            &json!({ "kind": "migration_decline", "ids": ["architecture", "architecture"] })
+        ),
+        Ok(Event::MigrationStepsDeclineRequested { .. })
+    ));
+    assert!(event_from_json(&json!({ "kind": "migration_source" })).is_err());
+    assert!(event_from_json(&json!({ "kind": "migration_decline" })).is_err());
     let hash = "0".repeat(64);
     assert!(matches!(
         event_from_json(
@@ -629,5 +664,192 @@ fn doctor_fix_view_serializes_its_state_and_attempt() -> Result<(), Box<dyn Erro
     assert_eq!(value.get("attempt"), Some(&json!(7)));
     assert_eq!(value.get("reviewed"), Some(&json!(true)));
     assert!(value.get("file").and_then(Value::as_str).is_some());
+    Ok(())
+}
+
+#[test]
+fn history_snapshot_error_is_serialized() -> Result<(), Box<dyn Error>> {
+    let view = nhs_gui::bridge::HistoryView {
+        reason_code: "history_read_only",
+        reason: "read-only",
+        generations: Vec::new(),
+        snapshots: Vec::new(),
+        snapshots_error: Some("snapshot broken.json could not be read".to_string()),
+        cross_check: nhs_gui::bridge::CrossCheckView {
+            state: "unavailable",
+            ids: Vec::new(),
+            current: None,
+            reason: Some("test".to_string()),
+        },
+    };
+    let value = serde_json::to_value(view)?;
+    assert_eq!(
+        value.get("snapshots_error").and_then(Value::as_str),
+        Some("snapshot broken.json could not be read")
+    );
+    Ok(())
+}
+
+#[test]
+fn history_three_state_and_current_source_are_serialized() -> Result<(), Box<dyn Error>> {
+    let view = nhs_gui::bridge::HistoryView {
+        reason_code: "history_read_only",
+        reason: "read-only",
+        generations: vec![nhs_gui::bridge::GenerationView {
+            id: Some(3),
+            link: "/profiles/home-manager-3-link".to_string(),
+            target: None,
+            current: true,
+            current_source: "fallback-highest",
+        }],
+        snapshots: Vec::new(),
+        snapshots_error: None,
+        cross_check: nhs_gui::bridge::CrossCheckView {
+            state: "disagree",
+            ids: Vec::new(),
+            current: None,
+            reason: Some("generation ids differ".to_string()),
+        },
+    };
+    let value = serde_json::to_value(view)?;
+    assert_eq!(
+        value
+            .get("generations")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("current_source"))
+            .and_then(Value::as_str),
+        Some("fallback-highest")
+    );
+    assert_eq!(
+        value
+            .get("cross_check")
+            .and_then(|cross| cross.get("state")),
+        Some(&json!("disagree"))
+    );
+    Ok(())
+}
+
+fn migration_profile(
+    arch: &str,
+    nix_presence: Presence,
+    nix_version: Fact<String>,
+) -> Result<MachineProfileV1, Box<dyn Error>> {
+    let base = ProfileV1::new(
+        HostProfile {
+            os: Fact::Known("linux".to_string()),
+            arch: Fact::Known(arch.to_string()),
+            user: Fact::Known("tester".to_string()),
+        },
+        ConfigProfile {
+            layout: nhs_core::profile::ConfigLayout::ClassicHome,
+            main_file: Fact::Absent,
+            flake_references_home_nix: Fact::Absent,
+        },
+        ToolchainProfile {
+            nix: ToolProfile {
+                presence: nix_presence,
+                version: nix_version,
+                invocation: Fact::Known(ToolInvocation::OnPath),
+            },
+            home_manager: ToolProfile {
+                presence: Presence::Present,
+                version: Fact::Known("26.11".to_string()),
+                invocation: Fact::Known(ToolInvocation::OnPath),
+            },
+        },
+        Fact::Absent,
+        PackageInventory::Absent,
+        Vec::new(),
+    )?;
+    Ok(MachineProfileV1::new(
+        base,
+        HostExtras {
+            distribution: Fact::Known(DistributionInfo {
+                id: Fact::Known("cachyos".to_string()),
+                version_id: Fact::Known("1".to_string()),
+                pretty_name: Fact::Known("CachyOS".to_string()),
+            }),
+            kernel: Fact::Known("6.1.0".to_string()),
+        },
+        Fact::Absent,
+        Vec::new(),
+    )?)
+}
+
+#[test]
+fn migration_view_is_summary_only_and_plan_digest_is_rust_verified() -> Result<(), Box<dyn Error>> {
+    let target = migration_profile(
+        "x86_64",
+        Presence::Absent,
+        Fact::Unknown {
+            code: ProfileUnknownCode::NotProbed,
+        },
+    )?;
+    let source = migration_profile(
+        "x86_64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    )?;
+    let mut app = App::new();
+    app.handle(Event::MigrationTargetLoaded { result: Ok(target) });
+    app.handle(Event::MigrationSourceLoaded { result: Ok(source) });
+    app.handle(Event::MigrationCompareRequested);
+    app.handle(Event::MigrationPlanRequested);
+    let state = state_of(&app);
+    let value = serde_json::to_value(&state)?;
+    assert_eq!(value.pointer("/migration/stage"), Some(&json!("planned")));
+    assert_eq!(
+        value.pointer("/migration/target/arch"),
+        Some(&json!("x86_64"))
+    );
+    assert_eq!(
+        value.pointer("/migration/target/distribution"),
+        Some(&json!("cachyos 1"))
+    );
+    assert_eq!(
+        value.pointer("/migration/target/digest_available"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        value.pointer("/migration/plan/digest_valid"),
+        Some(&json!(true))
+    );
+    assert!(value.pointer("/migration/plan/steps").is_some());
+    let serialized = serde_json::to_string(&value)?;
+    for forbidden in ["\"base\"", "\"user\"", "\"host_extras\"", "/home/"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "migration view leaked {forbidden}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_source_reads_the_selected_profile_without_writing() -> Result<(), Box<dyn Error>> {
+    let (dir, service, state_dir) = scratch()?;
+    let source = migration_profile(
+        "aarch64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    )?;
+    let path = dir.path().join("source-profile.json");
+    fs::write(&path, serde_json::to_vec(&source)?)?;
+    let state = service.dispatch(Event::MigrationSourceRequested { path })?;
+    let migration = state.migration.ok_or("migration state missing")?;
+    assert_eq!(migration.stage, "source_loaded");
+    assert_eq!(
+        migration
+            .source
+            .as_ref()
+            .and_then(|source| source.arch.as_deref()),
+        Some("aarch64")
+    );
+    assert!(state.busy.is_none());
+    assert!(
+        !state_dir.exists(),
+        "reading a source profile must not create the state directory"
+    );
     Ok(())
 }

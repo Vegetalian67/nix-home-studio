@@ -23,8 +23,9 @@ use std::sync::Mutex;
 use nhs_core::discovery::Layout;
 use nhs_core::edit::{EditEngine, StateLayout};
 use nhs_core::proc::{CancelToken, CommandSpec, Outcome, RunError, Runner, Stream};
-use nhs_core::validation::{validate, validate_with_limits, Limits, ValidationError};
-use nhs_core::RealFs;
+use nhs_core::validation::{
+    validate_on_system, validate_with_limits_on_system, Limits, ValidationError,
+};
 
 /// What the build could see from its working directory, captured while it runs
 /// (the copy is removed on success, so it cannot be inspected afterwards).
@@ -131,13 +132,10 @@ impl Fixture {
     }
 
     fn engine(&self) -> EditEngine<'_> {
-        EditEngine::new(
-            &RealFs,
-            StateLayout {
-                state_dir: self.state.clone(),
-                config_root: self.root.clone(),
-            },
-        )
+        EditEngine::on_system(StateLayout {
+            state_dir: self.state.clone(),
+            config_root: self.root.clone(),
+        })
     }
 
     /// A plan that rewrites `home.nix` with one extra import.
@@ -162,8 +160,7 @@ fn validate_fixture(
     runner: &ScriptedRunner,
 ) -> Result<nhs_core::ValidationReport, ValidationError> {
     let mut sink = |_: Stream, _: &str| {};
-    validate(
-        &RealFs,
+    validate_on_system(
         &fixture.layout(),
         &fixture.plan(),
         &fixture.state,
@@ -290,8 +287,7 @@ fn a_symlink_is_materialised_so_the_copy_cannot_write_through() {
 
     let runner = ScriptedRunner::succeeding();
     let mut sink = |_: Stream, _: &str| {};
-    let report = validate(
-        &RealFs,
+    let report = validate_on_system(
         &fixture.layout(),
         &plan,
         &fixture.state,
@@ -327,8 +323,7 @@ fn the_file_count_limit_is_refused() {
     let fixture = Fixture::new();
     let runner = ScriptedRunner::succeeding();
     let mut sink = |_: Stream, _: &str| {};
-    let error = validate_with_limits(
-        &RealFs,
+    let error = validate_with_limits_on_system(
         &fixture.layout(),
         &fixture.plan(),
         &fixture.state,
@@ -360,8 +355,7 @@ fn the_byte_limit_is_enforced() {
     let fixture = Fixture::new();
     let runner = ScriptedRunner::succeeding();
     let mut sink = |_: Stream, _: &str| {};
-    let error = validate_with_limits(
-        &RealFs,
+    let error = validate_with_limits_on_system(
         &fixture.layout(),
         &fixture.plan(),
         &fixture.state,
@@ -387,8 +381,7 @@ fn an_unsupported_layout_is_refused() {
         profile_dir: fixture.root.clone(),
         generations: Vec::new(),
     };
-    let error = validate(
-        &RealFs,
+    let error = validate_on_system(
         &layout,
         &fixture.plan(),
         &fixture.state,
@@ -415,7 +408,7 @@ fn the_build_front_door_is_a_build_and_never_a_switch() {
 
     let commands = runner.commands();
     let args: Vec<String> = commands[0]
-        .args
+        .argv()
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
@@ -435,8 +428,7 @@ fn the_build_front_door_is_a_build_and_never_a_switch() {
     };
     let runner = ScriptedRunner::succeeding();
     let mut sink = |_: Stream, _: &str| {};
-    validate(
-        &RealFs,
+    validate_on_system(
         &flake,
         &fixture.plan(),
         &fixture.state,
@@ -447,7 +439,7 @@ fn the_build_front_door_is_a_build_and_never_a_switch() {
     .expect("validate flake");
     let commands = runner.commands();
     let args: Vec<String> = commands[0]
-        .args
+        .argv()
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
@@ -488,8 +480,7 @@ fn every_entry_in_the_copy_is_a_regular_file_or_directory() {
     let fixture = Fixture::new();
     let runner = ScriptedRunner::succeeding();
     let mut sink = |_: Stream, _: &str| {};
-    let report = validate(
-        &RealFs,
+    let report = validate_on_system(
         &fixture.layout(),
         &fixture.plan(),
         &fixture.state,
@@ -532,8 +523,7 @@ fn a_plan_path_outside_the_tree_is_refused() {
 
     let runner = ScriptedRunner::succeeding();
     let mut sink = |_: Stream, _: &str| {};
-    let error = validate(
-        &RealFs,
+    let error = validate_on_system(
         &fixture.layout(),
         &plan,
         &fixture.state,

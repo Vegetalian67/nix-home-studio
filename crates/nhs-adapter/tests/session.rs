@@ -21,10 +21,11 @@ use std::time::Duration;
 
 use nhs_adapter::Session;
 use nhs_app::{
-    App, ApplyResult, ApplyState, DoctorResult, Event, GenerationCrossCheck, Intent,
-    PlanFailureKind, RefusalCode, Step,
+    App, ApplyResult, ApplyState, DoctorFixFailure, DoctorResult, Event, GenerationCrossCheck,
+    Intent, PlanFailureKind, RefusalCode, Step,
 };
 use nhs_core::catalog::Filters;
+use nhs_core::discovery::GenerationIndeterminate;
 use nhs_core::proc::{CancelToken, CommandSpec, Outcome, Program, RunError, Runner, Stream};
 use nhs_core::Sha256;
 
@@ -42,8 +43,8 @@ impl Runner for FakeRunner {
     ) -> Result<Outcome, RunError> {
         assert_eq!(spec.program, Program::HomeManager);
         assert_eq!(
-            spec.args,
-            vec![std::ffi::OsString::from("generations")],
+            spec.argv(),
+            &[std::ffi::OsString::from("generations")],
             "the approved call is exactly `home-manager generations`"
         );
         assert!(spec.timeout <= Duration::from_secs(10));
@@ -241,6 +242,7 @@ fn discover_reports_the_layout_and_the_state_directory() {
         Event::HistoryLoaded {
             generations,
             snapshots,
+            snapshots_error,
             ..
         } => {
             assert!(
@@ -248,6 +250,34 @@ fn discover_reports_the_layout_and_the_state_directory() {
                 "this fixture has no profile, so there is no generation to list"
             );
             assert!(snapshots.is_empty(), "nothing was applied yet");
+            assert!(
+                snapshots_error.is_none(),
+                "a missing snapshots directory is an empty history, not an error"
+            );
+        }
+        other => panic!("expected HistoryLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn history_reports_a_corrupt_snapshot_instead_of_zero_snapshots() {
+    let fixture = Fixture::classic();
+    let snapshots = fixture.state.join("snapshots");
+    fs::create_dir_all(&snapshots).expect("snapshots dir");
+    fs::write(snapshots.join("broken.json"), "not valid json").expect("broken snapshot");
+    let session = fixture.session();
+    match history_event(&session, "") {
+        Event::HistoryLoaded {
+            snapshots,
+            snapshots_error,
+            ..
+        } => {
+            assert!(snapshots.is_empty());
+            let error = snapshots_error.expect("a corrupt record must be an error");
+            assert!(
+                error.contains("broken"),
+                "error must name the record: {error}"
+            );
         }
         other => panic!("expected HistoryLoaded, got {other:?}"),
     }
@@ -745,7 +775,7 @@ fn history_marks_the_engine_unavailable_when_the_cross_check_fails() {
     });
     match event {
         Event::HistoryLoaded { cross_check, .. } => match cross_check {
-            GenerationCrossCheck::Unavailable { .. } => {}
+            GenerationCrossCheck::Indeterminate { .. } => {}
             other => panic!("expected unavailable, got {other:?}"),
         },
         other => panic!("expected HistoryLoaded, got {other:?}"),
@@ -1039,13 +1069,13 @@ fn format_fix_stale_hash_runs_no_tool_and_keeps_the_file() {
     match session.build_doctor_fix(1, &layout, &home, wrong) {
         Event::DoctorFixFailed {
             attempt: 1, code, ..
-        } => assert_eq!(code, "stale_candidate"),
+        } => assert_eq!(code, DoctorFixFailure::StaleCandidate),
         other => panic!("expected stale DoctorFixFailed, got {other:?}"),
     }
     assert!(!sentinel.exists(), "no tool may run for a stale candidate");
     assert_eq!(fs::read_to_string(&home).expect("unchanged"), original);
     match session.apply_doctor_fix(1) {
-        Event::DoctorFixFailed { code, .. } => assert_eq!(code, "stale_candidate"),
+        Event::DoctorFixFailed { code, .. } => assert_eq!(code, DoctorFixFailure::StaleCandidate),
         other => panic!("a stale candidate must not leave a format plan: {other:?}"),
     }
     match session.apply(1) {
@@ -1076,7 +1106,7 @@ fn package_and_format_plans_do_not_cross_apply() {
         other => panic!("a format-only tree must not have a package plan: {other:?}"),
     }
     match session.apply_doctor_fix(1) {
-        Event::DoctorFixFailed { code, .. } => assert_eq!(code, "stale_candidate"),
+        Event::DoctorFixFailed { code, .. } => assert_eq!(code, DoctorFixFailure::StaleCandidate),
         other => panic!("no format plan exists yet: {other:?}"),
     }
 
@@ -1109,7 +1139,7 @@ fn format_fix_never_reaches_a_system_root() {
     };
     match session.build_doctor_fix(1, &layout, &home, Sha256::of_bytes(b"bytes")) {
         Event::DoctorFixFailed { code, .. } => {
-            assert_eq!(code, "system_root_not_supported")
+            assert_eq!(code, DoctorFixFailure::SystemRootNotSupported)
         }
         other => panic!("system root must not format: {other:?}"),
     }
@@ -1137,7 +1167,7 @@ fn format_fix_apply_refuses_if_the_file_changed_after_the_plan() {
     }
     fs::write(&home, "changed outside\n").expect("external change");
     match session.apply_doctor_fix(1) {
-        Event::DoctorFixFailed { code, .. } => assert_eq!(code, "stale_candidate"),
+        Event::DoctorFixFailed { code, .. } => assert_eq!(code, DoctorFixFailure::StaleCandidate),
         other => panic!("expected stale apply refusal, got {other:?}"),
     }
     assert_eq!(
@@ -1196,5 +1226,231 @@ fn format_validation_uses_the_store_toolchain_when_path_is_empty() {
             "the store-resolved home-manager must validate the format plan"
         ),
         other => panic!("expected format validation, got {other:?}"),
+    }
+}
+
+#[test]
+fn apply_refuses_a_plan_from_another_revision() {
+    let fixture = Fixture::classic();
+    let session = fixture.session();
+    let home = fixture.config().join("home.nix");
+    let before = fs::read_to_string(&home).expect("home before");
+    assert!(matches!(
+        session.plan(1, &["firefox".to_string()], &[]),
+        Event::PlanBuilt { revision: 1, .. }
+    ));
+    match session.apply(2) {
+        Event::ApplyFinished {
+            revision: 2,
+            result: ApplyResult::Failed { message },
+        } => assert!(message.contains("no longer current")),
+        other => panic!("expected revision refusal, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&home).expect("home after"), before);
+}
+
+#[test]
+fn apply_uses_the_second_plan_after_replanning() {
+    let fixture = Fixture::classic();
+    let session = fixture.session();
+    assert!(matches!(
+        session.plan(1, &["firefox".to_string()], &[]),
+        Event::PlanBuilt { revision: 1, .. }
+    ));
+    assert!(matches!(
+        session.plan(2, &["neovim".to_string()], &[]),
+        Event::PlanBuilt { revision: 2, .. }
+    ));
+    match session.apply(1) {
+        Event::ApplyFinished {
+            result: ApplyResult::Failed { .. },
+            ..
+        } => {}
+        other => panic!("revision 1 must be refused after replanning: {other:?}"),
+    }
+    match session.apply(2) {
+        Event::ApplyFinished {
+            result: ApplyResult::Applied { .. },
+            ..
+        } => {}
+        other => panic!("revision 2 must apply: {other:?}"),
+    }
+    let module = fs::read_to_string(fixture.config().join("modules/nhs-packages.nix"))
+        .expect("module written");
+    assert!(module.contains("neovim"), "{module}");
+    assert!(!module.contains("firefox"), "{module}");
+}
+
+#[test]
+fn validate_refuses_a_plan_from_another_revision_without_scratch_or_write() {
+    let fixture = Fixture::classic();
+    let session = fixture.session();
+    let home = fixture.config().join("home.nix");
+    let before = fs::read_to_string(&home).expect("home before");
+    assert!(matches!(
+        session.plan(1, &["firefox".to_string()], &[]),
+        Event::PlanBuilt { revision: 1, .. }
+    ));
+    let mut sink = |_: nhs_core::proc::Stream, _: &str| {};
+    match session.validate(2, 7, &mut sink) {
+        Event::Progress(message) => {
+            assert!(
+                message.contains("plan changed before validation"),
+                "{message}"
+            );
+        }
+        Event::ValidationFinished { .. } => panic!("wrong revision must not validate"),
+        other => panic!("expected Progress, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&home).expect("home after"), before);
+    assert!(
+        !fixture.state.join("scratch").exists(),
+        "a refused validation must not create a scratch copy"
+    );
+}
+
+#[test]
+fn history_empty_output_is_a_complete_empty_observation() {
+    let fixture = Fixture::classic();
+    let session = fixture.session();
+    match history_event(&session, "   \n\n") {
+        Event::HistoryLoaded { cross_check, .. } => {
+            assert!(matches!(
+                cross_check,
+                GenerationCrossCheck::Agree { ref ids, current: None } if ids.is_empty()
+            ));
+        }
+        other => panic!("expected HistoryLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn history_partial_or_unparseable_output_is_indeterminate() {
+    let fixture = Fixture::profile_only();
+    let session = fixture.session();
+    for stdout in ["not an id\n", "id 1\nnot an id\n"] {
+        match history_event(&session, stdout) {
+            Event::HistoryLoaded { cross_check, .. } => {
+                assert!(matches!(
+                    cross_check,
+                    GenerationCrossCheck::Indeterminate {
+                        reason: GenerationIndeterminate::EngineOutputIncomplete { .. }
+                    }
+                ));
+            }
+            other => panic!("expected indeterminate HistoryLoaded, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn history_requires_an_explicit_current_marker_and_rejects_conflicts() {
+    let fixture = Fixture::profile_only();
+    let session = fixture.session();
+    let path_current = "id 3 -> /nix/store/current-generation\n";
+    match history_event(&session, path_current) {
+        Event::HistoryLoaded { cross_check, .. } => assert!(matches!(
+            cross_check,
+            GenerationCrossCheck::Indeterminate {
+                reason: GenerationIndeterminate::EngineCurrentMissing
+            }
+        )),
+        other => panic!("expected missing current, got {other:?}"),
+    }
+    let conflict = "id 3 -> /nix/store/gen3 (current)\nid 3 -> /nix/store/gen3 (current)\n";
+    match history_event(&session, conflict) {
+        Event::HistoryLoaded { cross_check, .. } => assert!(matches!(
+            cross_check,
+            GenerationCrossCheck::Indeterminate {
+                reason: GenerationIndeterminate::EngineOutputIncomplete { .. }
+            }
+        )),
+        other => panic!("expected incomplete current, got {other:?}"),
+    }
+    let duplicate = "id 3 -> /nix/store/gen3 (current)\nid 3 -> /nix/store/gen3\n";
+    match history_event(&session, duplicate) {
+        Event::HistoryLoaded { cross_check, .. } => assert!(matches!(
+            cross_check,
+            GenerationCrossCheck::Indeterminate {
+                reason: GenerationIndeterminate::EngineOutputIncomplete { .. }
+            }
+        )),
+        other => panic!("expected duplicate rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn history_passes_the_session_cancel_token_to_the_engine() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct CancelProbe(Arc<AtomicBool>);
+    impl Runner for CancelProbe {
+        fn run(
+            &self,
+            spec: &CommandSpec,
+            cancel: &CancelToken,
+            _sink: &mut dyn FnMut(Stream, &str),
+        ) -> Result<Outcome, RunError> {
+            assert_eq!(spec.program, Program::HomeManager);
+            assert_eq!(spec.argv(), &[std::ffi::OsString::from("generations")]);
+            self.0.store(cancel.is_cancelled(), Ordering::SeqCst);
+            Ok(Outcome {
+                status: std::process::ExitStatus::from_raw(0),
+                cancelled: false,
+                timed_out: false,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    let fixture = Fixture::classic();
+    let session = fixture.session();
+    session.cancel();
+    let saw = Arc::new(AtomicBool::new(false));
+    let event = session.history_with_runner(&CancelProbe(Arc::clone(&saw)));
+    assert!(matches!(event, Event::HistoryLoaded { .. }));
+    assert!(
+        saw.load(Ordering::SeqCst),
+        "the session cancellation token must reach the engine call"
+    );
+}
+
+#[test]
+fn history_maps_cancelled_or_timed_out_engine_to_indeterminate() {
+    struct StoppedRunner {
+        timed_out: bool,
+    }
+    impl Runner for StoppedRunner {
+        fn run(
+            &self,
+            _spec: &CommandSpec,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(Stream, &str),
+        ) -> Result<Outcome, RunError> {
+            Ok(Outcome {
+                status: std::process::ExitStatus::from_raw(0),
+                cancelled: !self.timed_out,
+                timed_out: self.timed_out,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })
+        }
+    }
+    let fixture = Fixture::profile_only();
+    let session = fixture.session();
+    for timed_out in [false, true] {
+        match session.history_with_runner(&StoppedRunner { timed_out }) {
+            Event::HistoryLoaded { cross_check, .. } => assert!(matches!(
+                cross_check,
+                GenerationCrossCheck::Indeterminate {
+                    reason: GenerationIndeterminate::EngineUnavailable { .. }
+                }
+            )),
+            other => panic!("expected indeterminate stopped engine, got {other:?}"),
+        }
     }
 }

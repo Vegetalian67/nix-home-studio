@@ -20,7 +20,7 @@ use nhs_core::edit::backup::{BackupEntry, BackupStore, RestoreGuard};
 use nhs_core::edit::snapshot::{Outcome, SnapshotStore};
 use nhs_core::edit::ChangeKind;
 use nhs_core::{EditEngine, EditError, FsView, MemFs, Sha256, StateLayout, WriteFs};
-use support::flaky::{Fault, Flaky, FlakyFs};
+use support::flaky::{Fault, FlakyFs};
 
 const MODULE: &str = "/home/tester/.config/home-manager/modules/nhs-packages.nix";
 const MAIN: &str = "/home/tester/.config/home-manager/home.nix";
@@ -638,66 +638,6 @@ fn a_failed_snapshot_update_reports_success_with_a_warning() {
     let store = SnapshotStore::new(fs.inner(), Path::new(support::EDIT_STATE_DIR));
     let snapshot = store.load(&applied.snapshot_id).expect("pending record");
     assert_eq!(snapshot.outcome, Outcome::Pending);
-}
-
-/// A failure on the middle file must not touch the files after it.
-#[test]
-fn a_failure_does_not_touch_files_the_plan_never_reached() {
-    use std::os::unix::fs::MetadataExt;
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path().join("config");
-    std::fs::create_dir_all(&root).expect("config tree");
-    let paths: Vec<PathBuf> = ["a.nix", "b.nix", "c.nix"]
-        .iter()
-        .map(|name| root.join(name))
-        .collect();
-    for path in &paths {
-        std::fs::write(path, support::valid_module("")).expect("seed");
-    }
-    let inodes_before: Vec<u64> = paths
-        .iter()
-        .map(|path| std::fs::metadata(path).expect("stat").ino())
-        .collect();
-
-    let state = dir.path().join("state");
-    let fs = Flaky::new(nhs_core::RealFs, Fault::RenameInto("b.nix"));
-    let engine = nhs_core::EditEngine::new(
-        &fs,
-        StateLayout {
-            state_dir: state,
-            config_root: root.clone(),
-        },
-    );
-
-    let plan = engine.plan(
-        paths
-            .iter()
-            .map(|path| {
-                engine
-                    .stage(path, &support::valid_module("  x = 1;\n"))
-                    .expect("stage")
-            })
-            .collect(),
-    );
-    engine.commit(&plan).expect_err("must fail on b.nix");
-
-    // a.nix was written then restored: its content is back but its inode may
-    // have changed. c.nix was never reached, so its inode must be identical.
-    let inode_after = std::fs::metadata(&paths[2]).expect("stat").ino();
-    assert_eq!(
-        inode_after, inodes_before[2],
-        "c.nix was never written, so it must not have been replaced"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&paths[2]).expect("read"),
-        support::valid_module("")
-    );
-    assert_eq!(
-        std::fs::read_to_string(&paths[0]).expect("read"),
-        support::valid_module(""),
-        "a.nix must be restored to its original content"
-    );
 }
 
 /// The dotfiles layout: `home.nix` inside the config tree is a symlink to a file
@@ -1348,4 +1288,29 @@ fn a_guarded_delete_immediately_follows_its_verifying_read() {
         format!("exists {created}"),
         "the observed state must come from one probe plus one read: {ops:#?}"
     );
+}
+
+/// NHS-B05: a corrupt snapshot record must be reported, not silently dropped
+/// into an empty history.
+#[test]
+fn a_corrupt_snapshot_record_is_reported_instead_of_hidden() {
+    let fs = support::edit_fixture().with_file(
+        format!("{}/snapshots/broken.json", support::EDIT_STATE_DIR),
+        "{ not a snapshot",
+    );
+    let store = SnapshotStore::new(&fs, Path::new(support::EDIT_STATE_DIR));
+    assert!(store.list_all().is_err(), "corrupt record must be an error");
+    assert!(
+        store.last_applied().is_err(),
+        "last_applied must not hide corruption"
+    );
+}
+
+/// NHS-B05: a missing snapshot directory genuinely means "nothing recorded".
+#[test]
+fn a_missing_snapshot_directory_is_an_empty_history() {
+    let fs = support::edit_fixture();
+    let store = SnapshotStore::new(&fs, Path::new(support::EDIT_STATE_DIR));
+    assert!(store.list_all().expect("no snapshots").is_empty());
+    assert!(store.last_applied().expect("last applied").is_none());
 }

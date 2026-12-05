@@ -361,7 +361,7 @@ fn attribute_prefixes_are_stripped() {
         nhs_core::fullcatalog::search_command(&res, Path::new("/work"), Limits::default());
     assert_eq!(command.program, Program::Nix);
     let args: Vec<String> = command
-        .args
+        .argv()
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();

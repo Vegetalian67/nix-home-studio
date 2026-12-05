@@ -12,6 +12,10 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
+use nhs_core::discovery::{
+    assess_generations, CurrentSource, EngineGenerations, GenerationCrossCheck,
+    GenerationIndeterminate, GenerationLink, GenerationMismatch, GenerationState,
+};
 use nhs_core::{detect, Layout, MemFs};
 
 #[test]
@@ -101,6 +105,11 @@ fn a_dangling_generation_is_listed_and_kept_as_current() {
         state.current,
         Some(4),
         "the profile link names generation 4 even though its target is missing"
+    );
+    assert_eq!(
+        state.current_source,
+        CurrentSource::Symlink,
+        "a dangling Store target does not downgrade an explicit profile symlink"
     );
     assert!(
         state
@@ -220,6 +229,7 @@ fn generation_state_marks_the_profile_target_as_current() {
         [Some(1), Some(2), Some(3)]
     );
     assert_eq!(state.current, Some(3));
+    assert_eq!(state.current_source, CurrentSource::Symlink);
 }
 
 /// Without a profile symlink the most recent generation is reported as current,
@@ -239,4 +249,189 @@ fn generation_state_falls_back_to_the_highest_id() {
     );
     assert_eq!(state.generations.len(), 3);
     assert_eq!(state.current, Some(3));
+    assert_eq!(state.current_source, CurrentSource::FallbackHighest);
+}
+
+fn profile(ids: &[u32], current: Option<u32>, source: CurrentSource) -> GenerationState {
+    GenerationState {
+        generations: ids
+            .iter()
+            .map(|id| GenerationLink {
+                id: Some(*id),
+                link: PathBuf::from(format!("/profiles/home-manager-{id}-link")),
+                target: Some(PathBuf::from(format!("/store/gen-{id}"))),
+            })
+            .collect(),
+        current,
+        current_source: source,
+    }
+}
+
+fn engine(ids: &[u32], current: Option<u32>) -> EngineGenerations {
+    EngineGenerations {
+        ids: ids.to_vec(),
+        current,
+    }
+}
+
+#[test]
+fn generation_assessment_ignores_id_order() {
+    let result = assess_generations(
+        &profile(&[3, 1, 2], Some(3), CurrentSource::Symlink),
+        engine(&[1, 2, 3], Some(3)),
+    );
+    assert_eq!(
+        result,
+        GenerationCrossCheck::Agree {
+            ids: vec![1, 2, 3],
+            current: Some(3)
+        }
+    );
+}
+
+#[test]
+fn generation_assessment_reports_missing_and_extra_ids() {
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2, 3], Some(3), CurrentSource::Symlink),
+            engine(&[1, 3], Some(3)),
+        ),
+        GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::IdSetsDiffer {
+                missing_from_engine: vec![2],
+                extra_in_engine: Vec::new()
+            }
+        }
+    );
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2], Some(2), CurrentSource::Symlink),
+            engine(&[1, 2, 4], Some(2)),
+        ),
+        GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::IdSetsDiffer {
+                missing_from_engine: Vec::new(),
+                extra_in_engine: vec![4]
+            }
+        }
+    );
+}
+
+#[test]
+fn generation_assessment_reports_current_difference_and_missing_marker() {
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2, 3], Some(3), CurrentSource::Symlink),
+            engine(&[1, 2, 3], Some(2)),
+        ),
+        GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::CurrentDiffers {
+                profile: Some(3),
+                engine: Some(2)
+            }
+        }
+    );
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2, 3], Some(3), CurrentSource::Symlink),
+            engine(&[1, 2, 3], None),
+        ),
+        GenerationCrossCheck::Indeterminate {
+            reason: GenerationIndeterminate::EngineCurrentMissing
+        }
+    );
+}
+
+#[test]
+fn generation_assessment_never_accepts_fallback_as_confirmed() {
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2, 3], Some(3), CurrentSource::FallbackHighest),
+            engine(&[1, 2, 3], Some(3)),
+        ),
+        GenerationCrossCheck::Indeterminate {
+            reason: GenerationIndeterminate::ProfileCurrentUnconfirmed { fallback: 3 }
+        }
+    );
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2, 3], Some(3), CurrentSource::FallbackHighest),
+            engine(&[1, 2], Some(2)),
+        ),
+        GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::IdSetsDiffer {
+                missing_from_engine: vec![3],
+                extra_in_engine: Vec::new()
+            }
+        }
+    );
+}
+
+#[test]
+fn generation_assessment_handles_empty_sides_and_current_not_in_ids() {
+    assert_eq!(
+        assess_generations(
+            &profile(&[], None, CurrentSource::Absent),
+            engine(&[], None),
+        ),
+        GenerationCrossCheck::Agree {
+            ids: Vec::new(),
+            current: None
+        }
+    );
+    assert_eq!(
+        assess_generations(
+            &profile(&[1], Some(1), CurrentSource::Symlink),
+            engine(&[], None),
+        ),
+        GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::IdSetsDiffer {
+                missing_from_engine: vec![1],
+                extra_in_engine: Vec::new()
+            }
+        }
+    );
+    assert_eq!(
+        assess_generations(
+            &profile(&[1, 2], Some(2), CurrentSource::Symlink),
+            engine(&[1, 2], Some(9)),
+        ),
+        GenerationCrossCheck::Indeterminate {
+            reason: GenerationIndeterminate::EngineCurrentNotInIds { current: 9 }
+        }
+    );
+}
+
+#[test]
+fn generation_state_is_absent_without_any_links() {
+    let state = nhs_core::discovery::generation_state(
+        &MemFs::new(),
+        Path::new("/home/tester/.local/state/nix/profiles"),
+    );
+    assert!(state.generations.is_empty());
+    assert_eq!(state.current, None);
+    assert_eq!(state.current_source, CurrentSource::Absent);
+}
+
+#[test]
+fn id_mismatch_wins_over_engine_current_not_in_ids() {
+    let result = assess_generations(
+        &profile(&[1, 2], Some(2), CurrentSource::Symlink),
+        engine(&[1, 3], Some(9)),
+    );
+    assert_eq!(
+        result,
+        GenerationCrossCheck::Disagree {
+            mismatch: GenerationMismatch::IdSetsDiffer {
+                missing_from_engine: vec![2],
+                extra_in_engine: vec![3]
+            }
+        }
+    );
+    assert!(!matches!(
+        result,
+        GenerationCrossCheck::Indeterminate {
+            reason: GenerationIndeterminate::EngineCurrentNotInIds { .. }
+        }
+    ));
 }

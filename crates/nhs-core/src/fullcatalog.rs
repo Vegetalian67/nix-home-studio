@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::edit::hash::Sha256;
-use crate::fs::WriteFs;
+use crate::fs::{SystemFs, WriteFs};
 use crate::proc::{CommandSpec, Program, RunError, Runner, Stream};
 use crate::revision::Resolution;
 
@@ -316,6 +316,22 @@ fn strip_attr_prefix(key: &str) -> Option<&str> {
 
 /// Build (or reuse) the full catalogue for `resolution`.
 #[allow(clippy::too_many_arguments)]
+pub fn build_on_system(
+    runner: &dyn Runner,
+    resolution: &Resolution,
+    state_dir: &Path,
+    cwd: &Path,
+    limits: Limits,
+    cancel: &crate::proc::CancelToken,
+    sink: &mut dyn FnMut(Stream, &str),
+) -> Result<Snapshot, CatalogError> {
+    static SYSTEM: SystemFs = SystemFs;
+    build(
+        &SYSTEM, runner, resolution, state_dir, cwd, limits, cancel, sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     fs: &dyn WriteFs,
     runner: &dyn Runner,
@@ -411,6 +427,11 @@ pub fn snapshot_path(state_dir: &Path, resolution: &Resolution) -> PathBuf {
 
 /// Read a cached snapshot, if one is usable right now.
 #[must_use]
+pub fn load_cached_on_system(state_dir: &Path, resolution: &Resolution) -> Option<Snapshot> {
+    static SYSTEM: SystemFs = SystemFs;
+    load_cached(&SYSTEM, state_dir, resolution)
+}
+
 pub fn load_cached(
     fs: &dyn WriteFs,
     state_dir: &Path,

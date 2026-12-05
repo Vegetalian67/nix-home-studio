@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::discovery::Layout;
 use crate::edit::{EditEngine, EditError, Plan, StateLayout};
-use crate::fs::{FsView, WriteFs};
+use crate::fs::{FsView, SystemFs, WriteFs};
 use crate::import::{inject_sidecar, ImportError};
 use crate::module::{
     self, Inventory, InventoryProblem, ModuleError, ModuleSpec, Setting, Style, Target,
@@ -276,6 +276,16 @@ impl std::error::Error for PrepareError {}
 /// Render or rewrite the sidecar, inject the import, and stage both changes.
 ///
 /// `module` overrides the default `<config_root>/modules/nhs-packages.nix`.
+pub fn prepare_on_system(
+    layout: &Layout,
+    state_dir: &Path,
+    module: Option<&Path>,
+    selection: &Selection,
+) -> Result<Prepared, PrepareError> {
+    static SYSTEM: SystemFs = SystemFs;
+    prepare(&SYSTEM, layout, state_dir, module, selection)
+}
+
 pub fn prepare(
     fs: &dyn WriteFs,
     layout: &Layout,

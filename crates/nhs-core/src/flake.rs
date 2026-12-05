@@ -16,19 +16,20 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rnix::ast::HasEntry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const FLAKE_FORMAT_VERSION: u32 = 1;
 pub const MAX_FLAKE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactSource {
     Static,
     Host,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub source: FactSource,
     pub evaluated: bool,
@@ -49,7 +50,7 @@ impl Provenance {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileState {
     Found,
@@ -72,14 +73,15 @@ pub enum FileState {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileFact {
     pub path: PathBuf,
     pub state: FileState,
     pub provenance: Provenance,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactState {
     Found,
@@ -90,7 +92,7 @@ pub enum FactState {
     TooLarge,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputKind {
     Flake,
@@ -99,7 +101,7 @@ pub enum InputKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownCode {
     DynamicExpression,
@@ -129,7 +131,8 @@ impl UnknownCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnknownFact {
     pub code: UnknownCode,
     pub scope: String,
@@ -137,7 +140,8 @@ pub struct UnknownFact {
     pub provenance: Provenance,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockOriginal {
     pub input_type: Option<String>,
     pub owner: Option<String>,
@@ -149,7 +153,8 @@ pub struct LockOriginal {
     pub raw: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockedRef {
     pub revision: Option<String>,
     pub nar_hash: Option<String>,
@@ -163,7 +168,8 @@ pub struct LockedRef {
     pub raw: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockInputEdge {
     pub name: String,
     pub node: Option<String>,
@@ -171,14 +177,16 @@ pub struct LockInputEdge {
     pub state: FactState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FollowEdge {
     pub input: String,
     pub target: String,
     pub state: FactState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockNode {
     pub id: String,
     pub original: Option<LockOriginal>,
@@ -189,7 +197,8 @@ pub struct LockNode {
     pub provenance: Provenance,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockFact {
     pub path: PathBuf,
     pub state: FileState,
@@ -201,13 +210,15 @@ pub struct LockFact {
     pub provenance: Provenance,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputRef {
     pub raw: String,
     pub input_type: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputFact {
     pub name: String,
     pub original: Option<InputRef>,
@@ -219,14 +230,16 @@ pub struct InputFact {
     pub unknowns: Vec<UnknownFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputFact {
     pub name: String,
     pub state: FactState,
     pub detail: Option<String>,
     pub provenance: Provenance,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputsFact {
     pub attribute_names: Vec<OutputFact>,
     pub state: FactState,
@@ -234,7 +247,8 @@ pub struct OutputsFact {
     pub unknowns: Vec<UnknownFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HomeManagerFact {
     pub attr: Option<String>,
     pub main_file: Option<PathBuf>,
@@ -245,7 +259,8 @@ pub struct HomeManagerFact {
     pub unknowns: Vec<UnknownFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NixosFact {
     pub host: Option<String>,
     pub main_file: Option<PathBuf>,
@@ -255,7 +270,8 @@ pub struct NixosFact {
     pub unknowns: Vec<UnknownFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompatibilityFact {
     pub host_arch: String,
     pub host_os: String,
@@ -269,7 +285,8 @@ pub struct CompatibilityFact {
     pub unknowns: Vec<UnknownFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlakeSnapshot {
     pub format_version: u32,
     pub root: PathBuf,

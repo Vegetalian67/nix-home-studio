@@ -153,6 +153,9 @@ pub struct Toolchain {
     /// Path to `nix`; the literal `nix` when none was found (which implies
     /// `home_manager` is `Absent`, because `NixRun` requires a nix binary).
     pub nix: PathBuf,
+    /// Whether `resolve_nix` found a real executable. The literal fallback in
+    /// `nix` must never be treated as presence.
+    pub nix_present: bool,
     pub home_manager: HmInvocation,
     /// Detected for display only. Never executed anywhere in the crate (D2).
     pub nixos_rebuild: Option<PathBuf>,
@@ -273,6 +276,7 @@ pub fn resolve_toolchain(fs: &dyn FsView, env: &EnvView) -> Toolchain {
 
     Toolchain {
         nix,
+        nix_present,
         home_manager,
         nixos_rebuild,
         attempts,

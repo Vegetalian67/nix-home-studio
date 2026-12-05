@@ -17,13 +17,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nhs_app::{
-    conflict_notices, strings, App, ApplyResult, ApplyState, DoctorFixState, DoctorResult,
-    DoctorStatus, Event, Intent, InventoryState, LogStream, NoticeCode, PackageHit, PlanState,
-    RefusalCode, ReviewState, SnapshotSummary, Step, MAX_LOG_LINES,
+    conflict_notices, strings, App, ApplyResult, ApplyState, DoctorFixFailure, DoctorFixState,
+    DoctorResult, DoctorStatus, Event, Intent, InventoryState, LogStream, NoticeCode, PackageHit,
+    PlanState, RefusalCode, ReviewState, SnapshotSummary, Step, MAX_LOG_LINES,
 };
 use nhs_core::catalog::{Catalog, Filters, FORMAT_VERSION};
 use nhs_core::classify::{Diagnosis, ErrorKind};
-use nhs_core::discovery::{Discovery, GenerationLink, GenerationState, Layout};
+use nhs_core::discovery::{CurrentSource, Discovery, GenerationLink, GenerationState, Layout};
 use nhs_core::doctor::{
     DoctorLimits, DoctorReport, DoctorState, FormatPreview, ToolAvailability, ToolId, ToolReport,
     ToolRunState,
@@ -43,6 +43,7 @@ fn discovery(layout: Layout) -> Discovery {
         generations: GenerationState {
             generations: Vec::new(),
             current: None,
+            current_source: CurrentSource::Absent,
         },
     }
 }
@@ -591,6 +592,7 @@ fn history_keeps_generations_and_snapshots_apart_and_read_only() {
             link: PathBuf::from("/home/tester/.local/state/nix/profiles/home-manager-3-link"),
             target: Some(PathBuf::from("/nix/store/abc-home-manager-generation")),
             current: true,
+            current_source: CurrentSource::Symlink,
         }],
         snapshots: vec![SnapshotSummary {
             id: "1700000000-1-000001".to_string(),
@@ -598,6 +600,7 @@ fn history_keeps_generations_and_snapshots_apart_and_read_only() {
             outcome: "applied".to_string(),
             files: 2,
         }],
+        snapshots_error: None,
         cross_check: Default::default(),
     });
 
@@ -2457,7 +2460,7 @@ fn doctor_fix_rejects_a_stale_preview_and_a_failed_validation() {
 
     app.handle(Event::DoctorFixFailed {
         attempt: app.doctor_fix().attempt,
-        code: "stale_candidate".to_string(),
+        code: DoctorFixFailure::StaleCandidate,
         detail: "changed".to_string(),
     });
     assert_eq!(app.doctor_fix().state, DoctorFixState::Stale);
@@ -2517,7 +2520,7 @@ fn doctor_fix_validation_unavailable_keeps_preview_and_blocks_apply() {
     app.handle(Event::DoctorFixValidationRequested);
     app.handle(Event::DoctorFixFailed {
         attempt: app.doctor_fix().attempt,
-        code: "validation_unavailable".to_string(),
+        code: DoctorFixFailure::ValidationUnavailable,
         detail: "no build for this layout".to_string(),
     });
     assert_eq!(
@@ -2570,4 +2573,426 @@ fn doctor_rerun_clears_the_format_fix_and_review() {
         refused.refusal.map(|refusal| refusal.code),
         Some(RefusalCode::DoctorFixNotValidated)
     );
+}
+
+#[test]
+fn history_can_report_an_incomplete_snapshot_list() {
+    let mut app = App::new();
+    app.handle(Event::HistoryLoaded {
+        generations: Vec::new(),
+        snapshots: Vec::new(),
+        snapshots_error: Some("snapshot broken.json could not be read".to_string()),
+        cross_check: Default::default(),
+    });
+    let history = app.history().expect("history");
+    assert_eq!(
+        history.snapshots_error.as_deref(),
+        Some("snapshot broken.json could not be read")
+    );
+    assert!(!history.snapshots_complete());
+    assert!(history.snapshots.is_empty());
+}
+
+#[test]
+fn doctor_fix_failure_strings_are_stable() {
+    assert_eq!(
+        DoctorFixFailure::SystemRootNotSupported.as_str(),
+        "system_root_not_supported"
+    );
+    assert_eq!(DoctorFixFailure::NoConfigRoot.as_str(), "no_config_root");
+    assert_eq!(DoctorFixFailure::FormatError.as_str(), "format_error");
+    assert_eq!(DoctorFixFailure::StaleCandidate.as_str(), "stale_candidate");
+    assert_eq!(
+        DoctorFixFailure::ValidationUnavailable.as_str(),
+        "validation_unavailable"
+    );
+    assert_eq!(
+        DoctorFixFailure::ValidationError.as_str(),
+        "validation_error"
+    );
+    assert_eq!(
+        DoctorFixFailure::WorkerStartFailed.as_str(),
+        "worker_start_failed"
+    );
+}
+
+#[test]
+fn history_preserves_three_state_and_current_source_projection() {
+    let mut app = App::new();
+    app.handle(Event::HistoryLoaded {
+        generations: vec![nhs_app::GenerationSummary {
+            id: Some(3),
+            link: PathBuf::from("/profiles/home-manager-3-link"),
+            target: None,
+            current: true,
+            current_source: CurrentSource::FallbackHighest,
+        }],
+        snapshots: Vec::new(),
+        snapshots_error: None,
+        cross_check: nhs_app::GenerationCrossCheck::Disagree {
+            mismatch: nhs_core::discovery::GenerationMismatch::IdSetsDiffer {
+                missing_from_engine: vec![3],
+                extra_in_engine: Vec::new(),
+            },
+        },
+    });
+    let history = app.history().expect("history");
+    assert_eq!(
+        history.generations[0].current_source,
+        CurrentSource::FallbackHighest
+    );
+    assert!(matches!(
+        history.cross_check,
+        nhs_app::GenerationCrossCheck::Disagree { .. }
+    ));
+}
+
+// -- M11 P3B: migration state (read-only) -----------------------------------
+
+use nhs_app::{MigrationStage, MigrationState};
+use nhs_core::machine_profile::{DistributionInfo, HostExtras, MachineProfileV1};
+use nhs_core::migration::{DimensionId, Status};
+use nhs_core::profile::{
+    ConfigProfile, Fact, HostProfile, PackageInventory, Presence, ProfileUnknownCode, ProfileV1,
+    ToolInvocation, ToolProfile, ToolchainProfile,
+};
+
+fn migration_profile(
+    arch: &str,
+    nix_presence: Presence,
+    nix_version: Fact<String>,
+) -> MachineProfileV1 {
+    let base = ProfileV1::new(
+        HostProfile {
+            os: Fact::Known("linux".to_string()),
+            arch: Fact::Known(arch.to_string()),
+            user: Fact::Known("tester".to_string()),
+        },
+        ConfigProfile {
+            layout: nhs_core::profile::ConfigLayout::ClassicHome,
+            main_file: Fact::Absent,
+            flake_references_home_nix: Fact::Absent,
+        },
+        ToolchainProfile {
+            nix: ToolProfile {
+                presence: nix_presence,
+                version: nix_version,
+                invocation: Fact::Known(ToolInvocation::OnPath),
+            },
+            home_manager: ToolProfile {
+                presence: Presence::Present,
+                version: Fact::Known("26.11".to_string()),
+                invocation: Fact::Known(ToolInvocation::OnPath),
+            },
+        },
+        Fact::Absent,
+        PackageInventory::Absent,
+        Vec::new(),
+    )
+    .expect("base migration profile");
+    MachineProfileV1::new(
+        base,
+        HostExtras {
+            distribution: Fact::Known(DistributionInfo {
+                id: Fact::Known("cachyos".to_string()),
+                version_id: Fact::Known("1".to_string()),
+                pretty_name: Fact::Known("CachyOS".to_string()),
+            }),
+            kernel: Fact::Known("6.1.0".to_string()),
+        },
+        Fact::Absent,
+        Vec::new(),
+    )
+    .expect("machine migration profile")
+}
+
+#[test]
+fn migration_source_request_is_an_intent_and_preserves_target() {
+    let target = migration_profile(
+        "x86_64",
+        Presence::Absent,
+        Fact::Unknown {
+            code: ProfileUnknownCode::NotProbed,
+        },
+    );
+    let mut app = App::new();
+    app.handle(Event::MigrationTargetLoaded { result: Ok(target) });
+    let response = app.handle(Event::MigrationSourceRequested {
+        path: PathBuf::from("/tmp/source.json"),
+    });
+    assert_eq!(
+        response.intents,
+        vec![Intent::LoadSourceProfile {
+            path: PathBuf::from("/tmp/source.json")
+        }]
+    );
+    assert_eq!(app.migration().stage, MigrationStage::SourceLoading);
+    assert!(app.migration().target.is_some());
+    assert!(app.migration().source.is_none());
+    assert!(app.migration().error.is_none());
+}
+
+#[test]
+fn migration_source_request_without_target_still_only_returns_intent() {
+    let mut app = App::new();
+    let response = app.handle(Event::MigrationSourceRequested {
+        path: PathBuf::from("/tmp/source.json"),
+    });
+    assert_eq!(
+        response.intents,
+        vec![Intent::LoadSourceProfile {
+            path: PathBuf::from("/tmp/source.json")
+        }]
+    );
+    assert_eq!(app.migration().stage, MigrationStage::SourceLoading);
+    assert!(app.migration().target.is_none());
+}
+
+#[test]
+fn migration_compares_nine_dimensions_and_plans_without_execution() {
+    let target = migration_profile(
+        "x86_64",
+        Presence::Absent,
+        Fact::Unknown {
+            code: ProfileUnknownCode::NotProbed,
+        },
+    );
+    let source = migration_profile(
+        "x86_64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    );
+    let mut app = App::new();
+    let response = app.handle(Event::MigrationTargetRequested);
+    assert_eq!(response.intents, vec![Intent::LoadTargetProfile]);
+    app.handle(Event::MigrationTargetLoaded { result: Ok(target) });
+    app.handle(Event::MigrationSourceLoaded { result: Ok(source) });
+    let response = app.handle(Event::MigrationCompareRequested);
+    assert!(response.intents.is_empty());
+    let comparison = app.migration().comparison.as_ref().expect("comparison");
+    assert_eq!(comparison.dimensions.len(), 9);
+    assert_eq!(
+        comparison
+            .dimensions
+            .iter()
+            .find(|row| row.dimension == DimensionId::HomeManagerPackages)
+            .expect("hm row")
+            .status,
+        Status::Indeterminate
+    );
+    assert_ne!(comparison.overall, Status::Compatible);
+    app.handle(Event::MigrationPlanRequested);
+    let plan = app.migration().plan.as_ref().expect("plan");
+    assert!(plan.verify_digest());
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|step| step.id().as_str() == "nix_presence"));
+    assert!(app.migration().error.is_none());
+}
+
+#[test]
+fn migration_decline_recomputes_and_never_executes() {
+    let target = migration_profile(
+        "x86_64",
+        Presence::Absent,
+        Fact::Unknown {
+            code: ProfileUnknownCode::NotProbed,
+        },
+    );
+    let source = migration_profile(
+        "x86_64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    );
+    let mut app = App::new();
+    app.handle(Event::MigrationTargetLoaded { result: Ok(target) });
+    app.handle(Event::MigrationSourceLoaded { result: Ok(source) });
+    app.handle(Event::MigrationCompareRequested);
+    app.handle(Event::MigrationPlanRequested);
+    let plan = app.migration().plan.as_ref().expect("plan");
+    let before = plan.digest().clone();
+    let presence_id = plan
+        .steps()
+        .iter()
+        .find(|step| step.id().as_str() == "nix_presence")
+        .expect("presence step")
+        .id()
+        .clone();
+    let response = app.handle(Event::MigrationStepsDeclined {
+        ids: vec![presence_id],
+    });
+    assert!(response.intents.is_empty());
+    let declined = app.migration().plan.as_ref().expect("declined plan");
+    assert_ne!(declined.digest(), &before);
+    assert!(declined.verify_digest());
+    assert!(declined
+        .steps()
+        .iter()
+        .any(|step| step.id().as_str() == "nix_profile_packages"
+            && step.status() == nhs_core::migration::StepStatus::Blocked));
+    assert!(app
+        .handle(Event::StepRequested(Step::Migration))
+        .intents
+        .is_empty());
+    assert_eq!(app.migration().stage, MigrationStage::Planned);
+}
+
+#[test]
+fn migration_rejects_missing_profiles_without_intents() {
+    let mut app = App::new();
+    let response = app.handle(Event::MigrationCompareRequested);
+    assert!(response.intents.is_empty());
+    assert_eq!(app.migration().stage, MigrationStage::Failed);
+    assert!(app.migration().error.is_some());
+    assert!(matches!(
+        app.migration(),
+        MigrationState {
+            target: None,
+            source: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn migration_plan_is_stable_without_profile_projection() {
+    let target = migration_profile(
+        "x86_64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    );
+    let source = migration_profile(
+        "x86_64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    );
+    let mut app = App::new();
+    app.handle(Event::MigrationTargetLoaded { result: Ok(target) });
+    app.handle(Event::MigrationSourceLoaded { result: Ok(source) });
+    app.handle(Event::MigrationCompareRequested);
+    app.handle(Event::MigrationPlanRequested);
+    assert!(app.migration().plan.is_some());
+    let before = app
+        .migration()
+        .plan
+        .as_ref()
+        .expect("plan")
+        .digest()
+        .clone();
+    // No raw profile identity is exposed to JS/service in this app state.
+    assert_eq!(app.migration().stage, MigrationStage::Planned);
+    assert_eq!(
+        app.migration().plan.as_ref().expect("plan").digest(),
+        &before
+    );
+}
+
+// P3B decline-ID resolution tests ------------------------------------------------
+
+fn migration_app_with_plan() -> App {
+    let target = migration_profile(
+        "x86_64",
+        Presence::Absent,
+        Fact::Unknown {
+            code: ProfileUnknownCode::NotProbed,
+        },
+    );
+    let source = migration_profile(
+        "x86_64",
+        Presence::Present,
+        Fact::Known("2.35.4".to_string()),
+    );
+    let mut app = App::new();
+    app.handle(Event::MigrationTargetLoaded { result: Ok(target) });
+    app.handle(Event::MigrationSourceLoaded { result: Ok(source) });
+    app.handle(Event::MigrationCompareRequested);
+    app.handle(Event::MigrationPlanRequested);
+    app
+}
+
+#[test]
+fn migration_decline_request_resolves_known_string_id() {
+    let mut app = migration_app_with_plan();
+    let before = app
+        .migration()
+        .plan
+        .as_ref()
+        .expect("plan")
+        .digest()
+        .clone();
+    let id = app.migration().plan.as_ref().expect("plan").steps()[0]
+        .id()
+        .as_str()
+        .to_string();
+    let response = app.handle(Event::MigrationStepsDeclineRequested { ids: vec![id] });
+    assert!(response.intents.is_empty());
+    let plan = app.migration().plan.as_ref().expect("declined plan");
+    assert_ne!(plan.digest(), &before);
+    assert!(plan.verify_digest());
+    assert_eq!(app.migration().stage, MigrationStage::Planned);
+    assert!(app.migration().error.is_none());
+}
+
+#[test]
+fn migration_decline_request_unknown_id_preserves_plan() {
+    let mut app = migration_app_with_plan();
+    let before = app
+        .migration()
+        .plan
+        .as_ref()
+        .expect("plan")
+        .digest()
+        .clone();
+    let response = app.handle(Event::MigrationStepsDeclineRequested {
+        ids: vec!["missing".to_string()],
+    });
+    assert!(response.intents.is_empty());
+    assert_eq!(app.migration().stage, MigrationStage::Failed);
+    assert!(app
+        .migration()
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("missing")));
+    assert_eq!(
+        app.migration()
+            .plan
+            .as_ref()
+            .expect("plan retained")
+            .digest(),
+        &before
+    );
+}
+
+#[test]
+fn migration_decline_request_deduplicates_ids() {
+    let mut app = migration_app_with_plan();
+    let id = app.migration().plan.as_ref().expect("plan").steps()[0]
+        .id()
+        .as_str()
+        .to_string();
+    let response = app.handle(Event::MigrationStepsDeclineRequested {
+        ids: vec![id.clone(), id],
+    });
+    assert!(response.intents.is_empty());
+    let plan = app.migration().plan.as_ref().expect("plan");
+    assert!(plan.verify_digest());
+    assert_eq!(
+        plan.steps()
+            .iter()
+            .filter(|step| step.status() == nhs_core::migration::StepStatus::Declined)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn migration_decline_request_without_plan_is_stable_and_has_no_intent() {
+    let mut app = App::new();
+    let response = app.handle(Event::MigrationStepsDeclineRequested {
+        ids: vec!["architecture".to_string()],
+    });
+    assert!(response.intents.is_empty());
+    assert_eq!(app.migration().stage, MigrationStage::Failed);
+    assert!(app.migration().error.is_some());
 }

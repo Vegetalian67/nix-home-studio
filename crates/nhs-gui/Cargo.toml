@@ -20,6 +20,7 @@ tauri = { version = "2.12", features = [] }
 tauri-build = { version = "2.7", features = [] }
 
 [dev-dependencies]
+nhs-core = { path = "../nhs-core", features = ["test-support"] }
 sha2 = "0.10"
 
 [lints.clippy]
