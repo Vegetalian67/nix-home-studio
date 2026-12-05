@@ -283,3 +283,5 @@ M11 依赖 M10 代码。建议改为 **两段（M10+M11 基础 / M12）或单批
 - T4 部分完成：新增 `docs/m10-m12-l3-read-only.md`；M10/M12 的真实只读 L3 子集通过
   （`nhs profile --json`、`nhs export --json`），M11 L3 仍 NOT RUN。
 - T5–T7 未开始。
+- T5 完成（2026-12-05）：新增 `docs/m11-l3-prerequisites.md`，M11 L3 标 DEFERRED（无第二台机器），roadmap §14/§8 已链接。
+- T6 完成（2026-12-05）：刷新 `docs/release-notes-0.1.0.md` 到批次基线 `8490234`，补 M8–M12 能力、L2/L3 缺口与打包遗留项；未跑 Nix build/CI，未发布。

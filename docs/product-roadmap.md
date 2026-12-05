@@ -95,7 +95,7 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | M8 | **只读 Flake Foundation 关闭 2026-11-17**（L2；求值/网络/store/写路径未做），见 `docs/m8-flake-foundation.md` |
 | M9 | **Nix Doctor 关闭 2026-11-17**（L2；真实 nixfmt/statix/deadnix 与真实桌面 L3 未跑），见 `docs/m9-nix-doctor.md` |
 | M10 | **L2 验收通过 2026-12-05**；L3 只读主机/Nix 子集通过（2026-12-05），HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
-| M11 | **L2 验收通过 2026-11-22**；L3 未跑（需第二台机器），见 `docs/m11-migration.md` |
+| M11 | **L2 验收通过 2026-11-22**；L3 未跑（DEFERRED：需第二台机器），见 `docs/m11-migration.md`、`docs/m11-l3-prerequisites.md` |
 | M12 | **L2 验收通过 2026-11-22**；L3 只读导出通过（`no_snapshots`，2026-12-05），真实快照语料/GUI/import 未验证，见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
 | 产品激活 / 回滚 | **产品从不执行** `home-manager switch` 或 rollback；E2E 只是测试沙箱 |
 | 真实主机 | profile-only 布局，4 generations，resolved current generation 4，Home Manager 从 store 解析 |
@@ -188,7 +188,7 @@ Domain A 优先做成熟；B–E 不得提前动工。
 | M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | **实现完成、只读验证通过（2026-11-17）**：core AST/lock 解析、adapter 有界只读、Flake 六区块页面、`STATE_VERSION=6`；真机 WebKitGTK 用 fixture HOME 验证，本机无真实 flake 根时 Flake 入口禁用并说明原因。未做求值/网络/store/写路径，见 `docs/m8-flake-foundation.md` |
 | M9 | Nix Doctor | 代码诊断与质量检查 | **实现完成、fixture 验证通过（2026-11-17）**：有界只读诊断（nixfmt/statix/deadnix）、PATH-only 的 nixd/nil 评估、用户根边界、`STATE_VERSION=8`、M9.5 的 nixfmt 预览→Diff→校验→确认→单一写入路径。本机无真实工具与真实桌面验收，见 `docs/m9-nix-doctor.md` |
 | M10 | Machine Profile | 机器环境档案（数据模型优先） | **实现完成、L2 验收通过（2026-12-05）**：`ProfileV1`/`MachineProfileV1` 严格解码与确定性编码、adapter 有界只读采集（2 s/64 KiB/cancel）、`nhs profile --json`；M11 的 A11 复用该出口。L3 只读主机/Nix 子集通过（2026-12-05）；HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
-| M11 | Migration | 跨设备、跨发行版迁移分析与计划 | **L2 验收通过（2026-11-22），L3 未跑**：只读档案比较、九维比较、迁移计划与 step decline，`STATE_VERSION=9`；证据见 `docs/m11-migration.md`；A3/A8 保留范围限制 |
+| M11 | Migration | 跨设备、跨发行版迁移分析与计划 | **L2 验收通过（2026-11-22），L3 未跑（DEFERRED：需第二台机器）**：只读档案比较、九维比较、迁移计划与 step decline，`STATE_VERSION=9`；证据见 `docs/m11-migration.md`，前置清单见 `docs/m11-l3-prerequisites.md`；A3/A8 保留范围限制 |
 | M12 | Lock & Export | 配置锁定、导出与复现 | **L2 验收通过（2026-11-22）；L3 只读导出通过（2026-12-05，`no_snapshots`）**：只读导出模型、严格 decode/digest、快照投影与脱敏、`nhs export` stdout；无 GUI/import/restore；真实快照语料未验证，证据见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
 
 依赖关系：M8 → M10 → M11 → M12 是硬依赖（先理解环境，才能记录档案，才能比较迁移，才能锁定复现）。
@@ -364,6 +364,7 @@ Status: **L2 验收通过（2026-12-05）；L3 只读主机/Nix 子集通过（2
 Status: **L2 验收通过（2026-11-22）；L3 未跑**。只读比较、计划与 decline 已落地，
 `STATE_VERSION=9`；验收证据见 `docs/m11-migration.md`，A3/A8 保留范围限制。
 L3 需真实第二台机器、真实 Nix/Home Manager 输出与真实桌面验证后再单独授权。
+L3 前置清单与阻塞记录见 `docs/m11-l3-prerequisites.md`（DEFERRED：无第二台机器）。
 
 ---
 
