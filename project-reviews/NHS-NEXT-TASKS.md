@@ -278,7 +278,7 @@ M11 依赖 M10 代码。建议改为 **两段（M10+M11 基础 / M12）或单批
 ## 执行记录（2026-12-05）
 
 - T1/T2 完成：新增 `docs/m10-machine-profile.md`，修正 roadmap §3/§8/§13/§20 的 M10 与基线表述。
-- T3 完成：门禁 10/10 退出码 0；按推荐单批提交为 `8490234`（分支 `m10-m12-l2-batch`，未推送/未合并）；
+- T3 完成：门禁 10/10 退出码 0；按推荐单批提交为 `8490234`，已合并推送为 `master`/`origin/master` `8cd712a`；
   `switch.rs` 删除为有意收紧，4 个测试已迁入 `crates/nhs-core/src/switch.rs` 的单元测试。
 - T4 部分完成：新增 `docs/m10-m12-l3-read-only.md`；M10/M12 的真实只读 L3 子集通过
   （`nhs profile --json`、`nhs export --json`），M11 L3 仍 NOT RUN。

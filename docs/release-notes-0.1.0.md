@@ -1,10 +1,10 @@
 # Nix Home Studio 0.1.0 — technical preview
 
 Status: **release-candidate notes; not published**. Code baseline:
-`8490234` (M10–M12 L2 batch) on branch `m10-m12-l2-batch`; `master` remains
-`01722d3`. The branch is **not merged and not pushed**. Documentation updates
-follow on the same branch. No Nix build, packaging, tag, or push was performed
-for this refresh.
+`8490234` (M10–M12 L2 batch), merged to `master` and pushed as `8cd712a` on
+2026-12-05. The previous `master`/M9 close-out was `01722d3`. Documentation
+updates are included in the same merge. No Nix build, packaging, or tag was
+performed for this refresh.
 
 ## Highlights
 

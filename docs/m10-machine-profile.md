@@ -82,5 +82,5 @@ consumes via `nhs profile --json`.
 - Any activated system, store query, or network access.
 
 The acceptance pass itself made no commit/push/tag; the batch was committed as
-`8490234` on branch `m10-m12-l2-batch` on 2026-12-05 (not pushed, not merged).
+`8490234` and merged to `master`/pushed as `8cd712a` on 2026-12-05.
 `docs/product-roadmap.md` records the L2/L3 status.
