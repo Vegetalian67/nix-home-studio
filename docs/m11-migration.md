@@ -1,9 +1,10 @@
 # M11 migration — L2 acceptance record
 
-Status: **M11 L2 ACCEPTED**
+Status: **M11 L2 ACCEPTED — L3 NOT RUN (DEFERRED)**
 Date: 2026-11-22
 Baseline HEAD: `01722d3`
-Evidence level: **L2 only; L3 NOT RUN**
+Evidence level: **L2 only; L3 NOT RUN / DEFERRED** (no second machine; see
+`docs/m11-l3-prerequisites.md`)
 Boundary: read-only migration analysis. No Apply, no execute, no switch, no rollback, no GC.
 
 This record follows `docs/gate-levels.md`. All required commands below were
@@ -54,7 +55,8 @@ own `$$`; the parent signals that pid. This is why the standalone E2E is
 All A1–A14 are satisfied for **L2**. A3 and A8 carry explicit scope limits above;
 no item is waived.
 
-**M11 L2 ACCEPTED. L3 NOT RUN.**
+**M11 L2 ACCEPTED. L3 NOT RUN / DEFERRED** (blocked on a real second machine;
+prerequisites in `docs/m11-l3-prerequisites.md`).
 
 ## Explicitly not verified (L3)
 
@@ -62,3 +64,5 @@ no item is waived.
 - Real `flake.lock` corpus; real activation, rollback, migration execution.
 - Real Tauri rendering on the target distribution (Xvfb/DOM counts only as L2).
 - **No execution, no switch, no rollback, no GC.**
+- L3 start conditions, authorization and sanitized evidence are listed in
+  `docs/m11-l3-prerequisites.md`; the blocker is `DEFERRED`, not `INVALID`.
