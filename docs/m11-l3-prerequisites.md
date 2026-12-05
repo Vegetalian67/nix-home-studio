@@ -49,6 +49,30 @@ is provided.
 | P6 | No execution control | source/DOM scan; no Apply button |
 | P7 | Sanitized evidence stored | no username, absolute home path, or secret |
 
+## Candidate assessment: iPad Pro 2022 + Henge + nix-darwin (2026-12-05)
+
+A macOS VM running nix-darwin inside Henge on an iPad Pro 2022 (Apple M2,
+`aarch64`) was considered. Under the current M11 scope it **cannot** serve as
+the L3 second machine:
+
+1. **The profile model is Linux Home Manager.** `config_layout` maps
+   `flake-home` / `classic-home` / `profile-only`; a nix-darwin configuration
+   is not detected and falls back to `ProfileOnly`/`Unknown`.
+   `host_extras.distribution` reads `/etc/os-release`, which does not exist on
+   macOS. The config and distribution dimensions would be Unknown/Absent, not
+   a real cross-machine comparison.
+2. **The migration page is Linux GUI only.** `nhs-gui` is packaged for
+   `x86_64-linux`, and M11 has no `nhs migrate` CLI. There is no supported way
+   to run compare/plan in that VM, and M11 L3 requires real desktop evidence.
+3. **Darwin support is out of scope.** Supporting nix-darwin would require a
+   profile/model extension and a macOS GUI build — a new domain with its own
+   design and boundary review (roadmap §5), not M11 L3.
+
+A Linux VM on the iPad could provide `aarch64-linux` Nix/Home Manager facts,
+but the GUI is `x86_64-linux` only and M11 L3 needs the desktop; that path also
+needs a packaging/support decision. Record this candidate as **not applicable
+for M11 L3**; do not use it as L3 evidence.
+
 ## Exit criteria
 
 When P1–P7 have real-machine evidence on two machines, append an L3 section to
