@@ -86,9 +86,10 @@ standalone binary bundle.
   CachyOS.
 - Screen-reader speech and the full 125%/150%/200% scaling matrix have not been
   completely verified (see `docs/m66-accessibility-report.md`).
-- The current GitHub Actions workflow runs Rust/frontend/safety gates but does
-  not build the Nix flake outputs. Nix build evidence is local/container
-  evidence, not CI evidence.
+- GitHub Actions now builds both Nix flake outputs and runs `nix flake check`
+  in a separate `nix` job (run `47541852318`, 4m57s), in parallel with the
+  Rust/frontend gates. Nix build evidence is now CI evidence for
+  `x86_64-linux`.
 - M9's real nixfmt/statix/deadnix binaries and real desktop L3 were not run;
   M9 acceptance is L2.
 - M10 L3 is partial: real host/Nix/profile facts were collected, but the real
@@ -123,8 +124,12 @@ standalone binary bundle.
   `docs/m10-m12-l3-read-only.md`.
 - Historical M7.4.1/M7.4.2 evidence remains in `docs/m7*`; the Nix CLI/GUI
   builds and flake check were **not re-run** for this refresh.
-- Remote CI was last recorded as run `42839249949` at `75ef2c1`; it was not
-  re-checked for this branch.
+- Remote CI run `47541852318` on `d9cf9e4`: `gates` passed in 2m25s and
+  `nix flake` passed in 4m57s (`nix build .#nhs-cli .#nhs-gui`, then
+  `nix flake check`). GitHub emits a Node.js 20 deprecation warning for
+  `actions/checkout@v4`, `actions/cache@v4`, and `actions/setup-node@v4`; it
+  is non-blocking and tracked as a P3 follow-up.
 
 The existing non-blocking flake warnings (missing app `meta` and the deprecated
-`nixfmt-rfc-style` alias) are known P3 items, not claims of a failed build.
+`nixfmt-rfc-style` alias) and the Actions Node.js 20 deprecation warning are
+known P3 items, not claims of a failed build.
