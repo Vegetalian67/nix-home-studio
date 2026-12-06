@@ -42,15 +42,13 @@ All commands were run one at a time, no parallel cargo/check-all.
 | A12 | **通过** | `export_restore_is_refused_and_reads_nothing`: exit 3, empty stdout, separate-safety-review message. |
 | A13 | **通过** | Purity grep: no `std::fs`, `std::process`, `std::env`, `SystemTime`, `TcpStream`, or `Command` in `export.rs`. |
 | A14 | **通过** | No GUI/import/restore implemented; `STATE_VERSION` is 9 in bridge and app; M10/M11 contracts unchanged by M12-F. |
-| A15 | **通过** | L3 explicitly NOT RUN below. |
+| A15 | **通过（L3 附录）** | L3 is partial: real-host read-only export passed; snapshot corpus/import/GUI/restore remain NOT RUN below. |
 
 ## Decision
 
 All A1–A15 pass for L2. **M12 L2 ACCEPTED. L3 PARTIAL.**
 
-Scope limits: fixture profiles/snapshots and a fixture CLI, no real machine, no
-real Nix/Home Manager, no real desktop, no GUI/import, no restore. The read-only
-export is stdout-only.
+Scope limits: fixture profiles/snapshots and a fixture CLI, plus the partial real-host read-only export below; no real snapshot corpus, no real desktop, no GUI/import, no restore. The export is stdout-only.
 
 ## Real-machine status (partial L3)
 

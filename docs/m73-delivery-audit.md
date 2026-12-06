@@ -3,6 +3,8 @@
 Date: 2026-11-06. Read-only checks plus one documentation fix; no feature work,
 no push, no tag move, no real Home Manager change, no Nix GC.
 
+Historical note (2026-12-06): the 32×32 icon limitation below was resolved by the 0.1.0 multi-size artwork in `crates/nhs-gui/icons/`; the rest records the 2026-11-06 state.
+
 ## 1. Delivery completeness
 
 Commands were run from the repository, not from a prepared shell:

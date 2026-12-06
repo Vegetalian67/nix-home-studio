@@ -1,9 +1,9 @@
 # NHS-M12 acceptance review
 
-Date: 2026-11-22
+Date: 2026-11-22 (L2 review); 2026-12-05 (partial L3 addendum)
 Baseline: `01722d3`
 Reviewer: local M12-F acceptance pass
-Decision: **ACCEPTED — M12 L2 only**
+Decision: **ACCEPTED — M12 L2; L3 PARTIAL addendum 2026-12-05**
 
 Design: `/home/ysz/orca/projects/project-reviews/NHS-M12-DESIGN.md`
 SHA-256 `27af297368ddddd5740273fca9d915d71365e1ec8b64ae80f82f3332e8d82a7c`
@@ -43,14 +43,15 @@ All required commands were run one at a time, with no parallel cargo or
 | A12 | 通过 | `export_restore_is_refused_and_reads_nothing` exit 3. |
 | A13 | 通过 | purity grep reports no forbidden APIs. |
 | A14 | 通过 | no GUI/import/restore; `STATE_VERSION=9`; M10/M11 contracts untouched. |
-| A15 | 通过 | L3 is explicitly NOT RUN. |
+| A15 | 通过 | L3 addendum 2026-12-05: real-host export partial; snapshot corpus/import/GUI still NOT RUN. |
 
 ## Acceptance status
 
 - **M12 L2: ACCEPTED.**
-- **L3: NOT RUN.**
-- Scope: fixture profiles/snapshots and fixture CLI only; no real machine,
-  real Nix/Home Manager, real desktop, GUI/import, or restore.
+- **L3: PARTIAL** (real-host export, 2026-12-05); snapshot corpus, import and
+  GUI export remain **NOT RUN**.
+- Scope: fixture profiles/snapshots and fixture CLI, plus the partial real-host
+  export addendum; no real snapshot corpus, real desktop, GUI/import, or restore.
 - Export is stdout-only and read-only; no switch, rebuild, rollback, GC, or
   user-config write.
 - No source/test/Cargo/CLI/GUI change was made by M12-F. Only the two acceptance
@@ -59,6 +60,10 @@ All required commands were run one at a time, with no parallel cargo or
 
 ## Explicitly not verified (L3)
 
-- Real machine export/import; real flake/lock corpus; real Nix/Home Manager.
+- Real snapshot corpus; import; real flake/lock corpus; real Nix/Home Manager.
 - Real desktop rendering; GUI export/import.
 - Restore implementation; file manifests; activation.
+
+## L3 addendum (2026-12-05)
+
+Real-host `nhs export --json` exited 0 with `no_snapshots`; strict decode, digest and redaction were verified. See `docs/m12-lock-export.md` and `docs/m10-m12-l3-read-only.md`. A real snapshot corpus, import/restore and GUI export remain **NOT RUN**.

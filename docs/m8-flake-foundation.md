@@ -1,6 +1,8 @@
 # M8 — Flake Foundation: implementation and verification
 
-Status: **implemented and read-only verified 2026-11-17**
+Status: **L2 READ-ONLY VERIFIED 2026-11-17** (fixture HOME and static parsing);
+real-machine flake corpus, desktop acceptance, evaluation, network, store and
+write path **L3 NOT RUN**
 Design: `docs/m8-flake-foundation-design.md` (approved 2026-11-17)
 Scope: read-only flake discovery, static `flake.nix`/`flake.lock` facts, and a
 separate Flake screen. No evaluation, network, store access, new process, or

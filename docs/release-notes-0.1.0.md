@@ -1,14 +1,17 @@
 # Nix Home Studio 0.1.0 — technical preview
 
-Status: **release-candidate notes; not published**. Code baseline:
-`8490234` (M10–M12 L2 batch), merged to `master` and pushed as `8cd712a` on
-2026-12-05. The previous `master`/M9 close-out was `01722d3`. Documentation
-updates are included in the same merge. No Nix build, packaging, or tag was
-performed for this refresh.
+Status: **release-candidate notes; not published**. Repository baseline:
+`093f9d9` (2026-12-06). The M10–M12 L2 batch `8490234` was merged to `master`
+and pushed as `8cd712a` on 2026-12-05; later commits are CI, icon and
+documentation only. The previous `master`/M9 close-out was `01722d3`. No tag or
+publication has been performed.
 
 ## Highlights
 
 - Separate Nix packages for the `nhs` CLI and `nhs-gui` desktop application.
+- Snowflake-and-penguin application icon: SVG source plus rendered PNGs from
+  16×16 through 512×512, installed through the hicolor theme and declared in
+  the Tauri metadata.
 - CLI discovery, planning, validation, build-only apply, curated package
   search, `nhs profile --json`, and stdout-only `nhs export --json`.
 - Tauri desktop workflow for package selection, module generation, per-file
@@ -80,18 +83,12 @@ standalone binary bundle.
 
 ## Known limitations
 
-- The installed icon is still a 32×32 placeholder.
 - There is no standalone `.deb`, AppImage or Flatpak package.
 - Native Ubuntu desktop behaviour is unverified; the verified native desktop is
   CachyOS.
 - Screen-reader speech and the full 125%/150%/200% scaling matrix have not been
   completely verified (see `docs/m66-accessibility-report.md`).
-- GitHub Actions now builds both Nix flake outputs and runs `nix flake check`
-  in a separate `nix` job (run `47541852318`, 4m57s), in parallel with the
-  Rust/frontend gates. Nix build evidence is now CI evidence for
-  `x86_64-linux`.
-- M9's real nixfmt/statix/deadnix binaries and real desktop L3 were not run;
-  M9 acceptance is L2.
+- M9's real nixfmt/statix/deadnix binaries and real desktop L3 were not run; acceptance is L2.
 - M10 L3 is partial: real host/Nix/profile facts were collected, but the real
   Home Manager version, a real flake/lock corpus, and the desktop were not
   verified.
@@ -122,8 +119,9 @@ standalone binary bundle.
 - **M12**: L2 accepted 2026-11-22; partial L3 real-host export with
   `no_snapshots`; see `docs/m12-lock-export.md` and
   `docs/m10-m12-l3-read-only.md`.
-- Historical M7.4.1/M7.4.2 evidence remains in `docs/m7*`; the Nix CLI/GUI
-  builds and flake check were **not re-run** for this refresh.
+- Historical M7.4.1/M7.4.2 evidence remains in `docs/m7*`; the Nix builds are
+  covered by the CI run below. A local `nix build .#nhs-gui` (exit 0) installed
+  the icon at eight hicolor sizes.
 - Remote CI run `47541852318` on `d9cf9e4`: `gates` passed in 2m25s and
   `nix flake` passed in 4m57s (`nix build .#nhs-cli .#nhs-gui`, then
   `nix flake check`). GitHub emits a Node.js 20 deprecation warning for

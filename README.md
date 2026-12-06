@@ -89,11 +89,11 @@ profile (Nix sessions normally do). Running `nhs-gui` directly always works.
 | CLI discovery/version/help, GUI `--check` / `--flow-check` | verified, including fresh temporary HOME/profile acceptance |
 | GUI on a native desktop | verified on the CachyOS development desktop; **not** verified on an Ubuntu desktop session |
 | `aarch64-linux` | not supported in 0.1.0; flake evaluation only, **not built or tested** |
-| Icon | 32×32 placeholder; production artwork is not done |
+| Icon | snowflake-and-penguin artwork in `crates/nhs-gui/icons/`, installed at 16–512 px in the hicolor theme |
 | deb / AppImage / Flatpak | not provided |
 | Rollback UI / execution | deliberately absent; History is read-only |
 | End-to-end activation | product never activates; the isolated test-only harness ran build → switch → install → rollback in a sandbox on 2026-11-08 |
-| GitHub Actions Nix builds | not run; CI covers Rust/frontend/safety gates, while Nix builds are local/container evidence |
+| GitHub Actions Nix builds | verified in run `47541852318` (2026-12-06): `nix build .#nhs-cli .#nhs-gui` and `nix flake check` pass in the `nix` job |
 | Screen-reader speech and full scaling matrix | not fully verified; see `docs/m66-accessibility-report.md` |
 
 ## Build and test

@@ -2,7 +2,7 @@
 
 Status: **DEFERRED — no real second machine available**
 Date: 2026-12-05
-Base: branch `m10-m12-l2-batch`; M11 L2 acceptance `docs/m11-migration.md`
+Base: M10–M12 L2 batch `8490234` (merged to `master` as `8cd712a`); M11 L2 acceptance `docs/m11-migration.md`
 Boundary: read-only migration analysis. No Apply, execute, switch, rollback, or
 GC exists in the product path; L3 proves comparison and planning only.
 

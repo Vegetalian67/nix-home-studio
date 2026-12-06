@@ -1,5 +1,7 @@
 # Repository baseline (before the first commit)
 
+Status: historical pre-first-commit baseline; current state is tracked in `docs/product-roadmap.md`. The text below describes the initial commit decision.
+
 This file describes what the first commit should contain, what it must not
 contain, and which checks were run. It exists so the initial commit is a
 reviewed decision rather than `git add -A`.

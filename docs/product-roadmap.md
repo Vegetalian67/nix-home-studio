@@ -2,7 +2,7 @@
 
 Status: **生效中**（负责人 2026-11-08 确认）
 Applies to: 所有后续里程碑、任务卡、代码评审与发布说明
-Baseline commit: `HEAD = origin/master = 8cd712a`（2026-12-05，M10–M12 L2 批次 `8490234` 已合并推送；M9 关闭点为 `01722d3`）。`.mcp.json` 与 `协作.md` 不属于本项目提交内容。工作区实时状态以 `git status` 为准。
+Baseline commit: repository baseline `093f9d9`（2026-12-06）；M10–M12 L2 批次 `8490234` 已合并推送为 `8cd712a`，之后只有 CI、图标与文档改动；M9 关闭点为 `01722d3`。`.mcp.json` 与 `协作.md` 不属于本项目提交内容。工作区实时状态以 `git status` 为准。
 
 这是本项目的长期依据。当代码、任务卡或口头描述与本文件冲突时，先停下来说明冲突，
 由负责人决定改代码还是改本文件；不得由 Agent 自行扩大范围或另立一套路线。
@@ -82,10 +82,10 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 
 | 项目 | 事实 |
 | --- | --- |
-| 分支 / 提交 | `master` = `origin/master`，`8cd712a`（2026-12-05）；M10–M12 L2 批次 `8490234` 已合并推送；M9 关闭点 `01722d3` |
+| 分支 / 提交 | `master` = `origin/master`，仓库基线 `093f9d9`（2026-12-06）；M10–M12 L2 批次 `8490234` 已合并为 `8cd712a`；M9 关闭点 `01722d3` |
 | 标签 | `m6.4` → `2616f2a`（未移动） |
 | 测试门禁 | **708 tests**（workspace 663 + GUI 45），2026-12-05 复核；`check-all.sh` 通过；日志 `/var/tmp/nhs-review-20261205/` |
-| GitHub Actions CI | 历史记录：run `42839249949`（head `75ef2c1`）；2026-11-10 后未再核对 |
+| GitHub Actions CI | run `47541852318`（head `d9cf9e4`，2026-12-06）：`gates` 2m25s、`nix` 4m57s，均通过；此前记录 run `42839249949`（head `75ef2c1`） |
 | M1–M6.3 | 已验收（发现、编辑引擎、模块生成、校验、GUI 骨架） |
 | M6.4 | 已验收，标签 `m6.4` |
 | M6.5 | 已验收（真实环境验收；修复“校验依赖 PATH”缺陷，提交 `c852646`） |
@@ -97,6 +97,7 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | M10 | **L2 验收通过 2026-12-05**；L3 只读主机/Nix 子集通过（2026-12-05），HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
 | M11 | **L2 验收通过 2026-11-22**；L3 未跑（DEFERRED：需第二台机器），见 `docs/m11-migration.md`、`docs/m11-l3-prerequisites.md` |
 | M12 | **L2 验收通过 2026-11-22**；L3 只读导出通过（`no_snapshots`，2026-12-05），真实快照语料/GUI/import 未验证，见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
+| 分级说明 | M1–M7 的“已验收/已关闭”是 gate-levels 生效前的历史措辞，未追认 L 级别；M8/M9 已按 `docs/gate-levels.md` 回填 L2，M10–M12 按 L2/L3 分列 |
 | 产品激活 / 回滚 | **产品从不执行** `home-manager switch` 或 rollback；E2E 只是测试沙箱 |
 | 真实主机 | profile-only 布局，4 generations，resolved current generation 4，Home Manager 从 store 解析 |
 | 未跟踪文件 | `.mcp.json`、`协作.md`（均不属于本项目提交内容） |
@@ -456,7 +457,7 @@ L3 REAL-MACHINE ACCEPTANCE / L4 CLOSED）。每个阶段结束必须给出：
   真实桌面启动与 AT-SPI 语义已验证；本机平铺合成器未按默认几何显示窗口，键盘
   焦点由自动化回归覆盖。屏幕阅读器语音、125% / 150% 缩放、真实 200% HiDPI、
   表头语音导航仍是环境/辅助技术验证缺口，不得报成通过。
-- **2026-12-05 当前阶段**：M7 只读收尾、M8、M9 已关闭；M10 补 L2 记账，M11/M12 L2 已于 2026-11-22 验收；M10/M12 已跑只读 L3 子集，M11 L3 未跑（需第二台机器）。M10–M12 L2 批次 `8490234` 已合并并推送为 `master`/`origin/master` `8cd712a`。以下 M7 段落保留为历史记录。
+- **2026-12-06 当前阶段**：CI 新增 `nix` job，run `47541852318` 通过（`gates` 2m25s、`nix` 4m57s）；应用图标改为多尺寸雪花+企鹅；本轮只做图标与文档一致性清理，不改变里程碑验收级别。仓库基线 `093f9d9`；M10–M12 L2 批次 `8490234` 已合并为 `8cd712a`。以下 M7 段落保留为历史记录。
 - 历史（2026-11-16）当前阶段为 `M7` (hm)：Home Manager 完整体验；WP1 布局识别、WP2 配置状态、
   WP3.1 只读库存、WP3.2 显式增删、WP3.3 冲突提示、WP3.4 搜索分页、
   WP4 错误诊断、WP5 备份说明、WP6 apply 可靠性、WP7 history 交叉校验与

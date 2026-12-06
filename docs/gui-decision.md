@@ -1,9 +1,6 @@
 # GUI toolkit decision (M6.2)
 
-Status: **draft — decided on measured facts, prototypes still outstanding.** This
-file is the record the M6 plan asks for: a one-page comparison of the candidates
-on single-binary packaging, Nix packaging effort, accessibility and runtime
-dependencies, plus what was actually verified on this machine.
+Status: **historical M6.2 decision record; Tauri was later implemented in `crates/nhs-gui`.** It remains the M6 comparison record.
 
 ## The correction that changes the comparison
 

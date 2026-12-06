@@ -6,6 +6,8 @@ environment; network allowed only inside that environment. No real Home Manager
 configuration is read or written, no Nix GC is run, no generation is deleted and
 no rollback UI is added.
 
+Historical note (2026-12-06): the 32×32 icon below is superseded by the 0.1.0 multi-size artwork in `crates/nhs-gui/icons/`; the rest records the 2026-11-06 state.
+
 ## 1. What existed before M7.3
 
 | Area | State |

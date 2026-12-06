@@ -1,7 +1,7 @@
 # M9 — Nix Doctor: design and boundary review
 
-Status: **implemented and fixture-verified 2026-11-17**; real-tool and
-real-desktop acceptance not run (`docs/m9-nix-doctor.md`)
+Status: **L2 READ-ONLY VERIFIED (fixtures) 2026-11-17**; real-tool and
+real-desktop acceptance **L3 NOT RUN** (`docs/m9-nix-doctor.md`)
 Date: 2026-11-17
 Source of scope: `docs/product-roadmap.md` §5 domain E, §7, §12
 Predecessor: M8 Flake Foundation (`docs/m8-flake-foundation.md`)

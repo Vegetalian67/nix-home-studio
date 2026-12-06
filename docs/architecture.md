@@ -1,6 +1,6 @@
 # Architecture
 
-Status: proposal, pending user approval. Derived from `docs/upstream-audit.md` (phase 0). No implementation has begun.
+Status: historical phase-0 design proposal; implementation is tracked in `docs/product-roadmap.md`; this is not a current status page.
 
 ## 1. Design drivers (from the audit)
 

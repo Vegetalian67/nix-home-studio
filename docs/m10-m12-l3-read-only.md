@@ -2,7 +2,7 @@
 
 Status: **L3 PARTIAL (read-only subset); M11 L3 NOT RUN**
 Date: 2026-12-05
-Branch: `m10-m12-l2-batch`; HEAD `8490234` (the M10–M12 L2 batch commit)
+Base: M10–M12 L2 batch `8490234` on `m10-m12-l2-batch`, later merged to `master` as `8cd712a`; the L3 run predates the merge.
 Boundary: read-only. No switch, rollback, GC, apply, or user-config write.
 
 This record follows `docs/gate-levels.md` §2. It covers only the real-machine,

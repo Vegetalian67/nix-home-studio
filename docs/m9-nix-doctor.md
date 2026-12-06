@@ -1,7 +1,7 @@
 # M9 — Nix Doctor: implementation and verification
 
-Status: **implemented and verified with fixtures 2026-11-17; real-tool and
-real-desktop acceptance not run**
+Status: **L2 READ-ONLY VERIFIED 2026-11-17** (fixtures); real-tool and
+real-desktop acceptance **L3 NOT RUN**
 Design: `docs/m9-nix-doctor-design.md` (approved 2026-11-17, amended for the
 M9.5 slice)
 Scope: bounded read-only diagnostics with `nixfmt`, `statix`, `deadnix`; a

@@ -1,6 +1,6 @@
 # M8 — Flake Foundation design and boundary review
 
-Status: **implemented and read-only verified 2026-11-17; see `docs/m8-flake-foundation.md`**
+Status: **L2 READ-ONLY VERIFIED 2026-11-17**; see `docs/m8-flake-foundation.md`
 Date: 2026-11-17
 Inputs: `docs/product-roadmap.md` §11, `docs/architecture.md`, current
 `discovery.rs`, `proc.rs`, bridge/app/GUI flow, and the M7 closeout evidence.
@@ -535,4 +535,5 @@ Remaining open questions are only stop conditions (evaluation, network,
 allowlist/process expansion, user-file writes, new schema versions). They require
 a new review; they do not block this design.
 
-**Design v2 ready. M8 production code has not started.**
+**Design v2 was ready at this point; M8 production code was later implemented —
+see `docs/m8-flake-foundation.md`.**
