@@ -63,8 +63,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   desktopItems = [ desktop ];
 
   postInstall = ''
-    install -Dm644 ${src}/crates/nhs-gui/icons/icon.png \
-      $out/share/icons/hicolor/32x32/apps/nix-home-studio.png
+    for size in 16 24 32 48 64 128 256 512; do
+      install -Dm644 ${src}/crates/nhs-gui/icons/''${size}x''${size}.png \
+        $out/share/icons/hicolor/''${size}x''${size}/apps/nix-home-studio.png
+    done
   '';
 
   meta = {
