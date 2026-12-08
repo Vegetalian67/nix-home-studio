@@ -22,7 +22,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   meta = {
     description = "Command-line front end for Nix Home Studio";
-    homepage = "https://github.com/yueshizhe2009/nix-home-studio";
+    homepage = "https://github.com/Vegetalian67/nix-home-studio";
     license = lib.licenses.asl20;
     mainProgram = "nhs";
     platforms = [ "x86_64-linux" ];

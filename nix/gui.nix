@@ -71,7 +71,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   meta = {
     description = "Nix Home Studio desktop application";
-    homepage = "https://github.com/yueshizhe2009/nix-home-studio";
+    homepage = "https://github.com/Vegetalian67/nix-home-studio";
     license = lib.licenses.asl20;
     mainProgram = "nhs-gui";
     platforms = [ "x86_64-linux" ];
