@@ -1,183 +1,184 @@
 # Nix Home Studio
 
-A Linux desktop application for people new to Nix and Home Manager: browse a
-curated package catalogue, build a Home Manager module, review the exact diff,
-validate it in a scratch copy, apply it with a backup, and read what was applied
-afterwards.
+[![CI](https://github.com/Vegetalian67/nix-home-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/Vegetalian67/nix-home-studio/actions/workflows/ci.yml)
 
-**What it does not do:** it never activates a configuration (`home-manager
-switch`), never touches NixOS system configuration, and does not roll back. The
-core can describe the one-step rollback that Home Manager supports, but nothing
-in this application executes it, and the history screen offers no rollback
-control.
+**A desktop app that makes Nix usable for people who are not NixOS users.**
 
-## Current state
+Use Nix's package library from any Linux distribution, build a Home Manager
+configuration you can read, review the exact diff, and keep a record of what was
+applied — without memorising the Nix command line first.
 
-The application is implemented through M7.4.3 as a 0.1.0 technical-preview
-candidate: discovery, catalogue search and selection, plan and per-file diff,
-review gate, asynchronous validation in a scratch copy, build-only apply with
-snapshots, and read-only history. It is built on Tauri 2 + WebKitGTK with the
-business rules in Rust; the iced and Tauri prototypes under
-`crates/nhs-gui-spike-*` are kept as the evidence from the toolkit comparison.
-M7.3 added separate Nix derivations for the CLI and GUI; M7.4.1 tightened the
-command-line interfaces and restricted package metadata to `x86_64-linux`. The
-M7 E2E close-out adds a clean-HOME creation hint; its isolated E2E harness ran
-build → switch → package install → rollback once in a disposable sandbox on
-2026-11-08. The product still never activates a configuration; Gate 8 now has
-test-only evidence.
+Status: **0.1.0 technical preview**, Linux only (`x86_64-linux` is the only
+built platform). It writes configuration but does **not** activate it yet;
+activation is the next milestone. macOS is planned, not supported in 0.1.0.
 
-The product route after that point is defined in
-[`docs/product-roadmap.md`](docs/product-roadmap.md): interaction and
-accessibility (M6.6, closed out 2026-11-09), Home Manager daily experience (M7),
-then a read-only Flake Foundation (M8), Nix Doctor (M9), Machine Profile (M10),
-Migration (M11) and Lock & Export (M12).
+## Why this exists
 
-## Layout
+A typical Ubuntu or Fedora desktop has a small repository and a cluttered home
+directory. Nix solves both — reproducible environments, 100,000+ packages, no
+dependency conflicts — but its interface is a language, a CLI and a set of
+conventions. Nix Home Studio is the missing front end for the common case:
 
-| Path | What lives there |
-| --- | --- |
-| `crates/nhs-core` | Discovery, catalogue, module generation, edit engine, validation, process control |
-| `crates/nhs-app` | Flow and safety gate; no filesystem, no process, no toolkit |
-| `crates/nhs-adapter` | The only place a front end touches the world |
-| `crates/nhs-cli` | Headless front end used by the test suite and by `nhs discover` |
-| `crates/nhs-gui` | The desktop application (own Cargo workspace) |
-| `crates/nhs-gui-spike-tauri`, `crates/nhs-gui-spike-iced` | M6.2 prototypes and their measurements |
-| `docs/` | Audit, architecture, implementation plan, GUI decision and release evidence |
-| `upstream/` | Read-only clones studied for the audit; **not** part of this repository |
+- find a package without learning `nix search`;
+- add it to a Home Manager module without hand-editing Nix;
+- see the diff and validate the result in a scratch copy before anything is
+  written;
+- keep a read-only history of generations and snapshots;
+- export a machine profile for comparison and migration planning (rebuilding a
+  machine from it is M18, not in 0.1.0).
 
-## Nix flake
+The product targets **any Linux distribution**, not only NixOS. NixOS system
+configuration is out of scope by design.
 
-The CLI and GUI are deliberately separate outputs, so a GTK/WebKitGTK problem
-cannot block the command-line delivery:
+## What works today
+
+| Capability | Where | Status |
+| --- | --- | --- |
+| Environment discovery (`nix`, Home Manager, profile, layouts) | GUI + `nhs discover` | Working |
+| Curated package catalogue (129 packages, 12 categories) | GUI + `nhs search` | Working |
+| Full nixpkgs search snapshot (opt-in, large) | `nhs search --full` | Working, CLI only |
+| Module generation, per-file diff, review gate | GUI + CLI | Working |
+| Scratch-copy validation | GUI + CLI | Working |
+| Guarded file writes with snapshots (never activates) | GUI + `nhs apply` | Working; real editable Home Manager config not exercised on this host |
+| Generation and snapshot history | GUI | Read-only |
+| Flake view (`flake.nix` / `flake.lock`, static parse) | GUI | L2 verified; no evaluation |
+| Nix Doctor (`nixfmt`, `statix`, `deadnix`; `nixd`/`nil` presence) | GUI | L2 verified; needs a Home Manager config root |
+| Machine profile JSON | `nhs profile --json` | L2 verified, partial L3 |
+| Cross-machine migration comparison and plan | GUI | Read-only; L3 deferred |
+| Lock / export | `nhs export --json` | stdout only; restore refused |
+
+“L2” means fixture and read-only verification. It is not real-machine
+acceptance; the exact gaps are listed in [Verification](#verification).
+
+## What it deliberately does not do (0.1.0)
+
+- **It never runs `home-manager switch`.** The confirmation token exists in the
+  core but is never granted; `nhs apply --switch` is refused with exit code 3.
+  Activation is designed as an explicit, reviewed step in M13.
+- **It does not roll back.** History is read-only; the one-step Home Manager
+  rollback is described in a data structure but no control executes it.
+- **It does not touch NixOS system configuration.** Detection only; no `sudo`,
+  no `nixos-rebuild`.
+- **It does not promote a profile install into a declarative one yet.** Today
+  the two modes are separate; the guided transaction that writes
+  `home.packages`, validates it, activates it and removes the profile copy is
+  designed for M13.
+- **No macOS build.** The architecture keeps platform-specific code behind an
+  adapter, but only Linux is built and tested.
+- **No `.deb`, AppImage or Flatpak.** Nix is the delivery mechanism.
+
+## Try it
+
+Requirements: a working Nix installation with flakes enabled, Linux
+`x86_64-linux`, and a desktop session.
 
 ```sh
-nix build .#nhs-cli     # ./result/bin/nhs
-nix build .#nhs-gui     # ./result/bin/nhs-gui, .desktop and icon
+git clone https://github.com/Vegetalian67/nix-home-studio
+cd nix-home-studio
+nix run .#nhs-gui          # desktop app
 nix run .#nhs-cli -- discover --json
-nix run .#               # the desktop application
 ```
 
-The GUI output is a wrapped binary that carries the WebKitGTK, GTK and GSettings
-environment. It is a Linux package for a Nix environment, not an AppImage or a
-distribution `.deb`.
+The GUI is a wrapped Nix package: GTK and WebKitGTK come from the Nix store, so
+the host distribution does not need to provide them.
 
-Install both front ends into the current Nix profile:
+## Install
+
+0.1.0 installs into a Nix profile. From a checkout:
 
 ```sh
-nix profile add .#nhs-cli       # Nix 2.35+; older Nix: nix profile install .#nhs-cli
-nix profile add .#nhs-gui       # provides `nhs-gui`, the .desktop entry and icon
-nhs discover --json
-nhs --version
-nhs-gui --check
-nhs-gui --version
+nix profile add .#nhs-gui        # app, desktop entry and icon
+nix profile add .#nhs-cli        # `nhs` command
+# Older Nix: `nix profile install` instead of `nix profile add`.
 ```
 
-Both front ends accept `--help`; the GUI handles it, `--check` and `--version`
-before GTK is initialised, so they also work without a display.
+A declarative install works today if you add the flake as an input yourself:
 
-`nix profile add` is the current spelling on Nix 2.35 and later. Older Nix
-releases use `nix profile install`; on 2.35+ that spelling still works but prints
-a deprecation hint. The desktop entry is installed into the
-profile's `share` tree, so the session's `XDG_DATA_DIRS` must include the
-profile (Nix sessions normally do). Running `nhs-gui` directly always works.
+```nix
+{
+  inputs.nix-home-studio.url = "github:Vegetalian67/nix-home-studio";
+  # ...
+  home.packages = [ inputs.nix-home-studio.packages.${pkgs.system}.nhs-gui ];
+}
+```
 
-### Verified and not verified
+The guided version of this — profile → declarative promotion — is **not in
+0.1.0**. When it lands, it will write the package into the managed
+`home.packages` block, validate and activate it, and only then remove the
+profile copy; a failure keeps the profile install intact.
+
+## Safety model
+
+- One write path: GUI → app → core → adapter. The GUI source is scanned by tests
+  to prove it never touches files or starts processes.
+- Apply requires a built plan, a successful validation of that exact revision
+  and an acknowledged diff; the gate is re-checked on confirmation, and the same
+  revision cannot be written twice.
+- Validation runs in a scratch copy; a failed run keeps the copy and records the
+  attempt.
+- External processes come from a closed allowlist: `nix`, `home-manager`,
+  `nixfmt`, `statix`, `deadnix`. No shell, no `nix-env`.
+- The Nix Doctor format fix re-reads and hash-checks the file, re-runs `nixfmt`
+  on those exact bytes, validates, and writes through the same edit engine.
+- Export writes nothing: output is stdout only, and `--restore` is refused.
+
+## Verification
+
+This is a technical preview with honest gaps. Fixture, container and Xvfb
+results are not presented as real-machine acceptance.
 
 | Area | Status |
 | --- | --- |
-| CLI and GUI Nix builds | verified on `x86_64-linux` (host and a clean Ubuntu 24.04 + Nix container) |
-| CLI discovery/version/help, GUI `--check` / `--flow-check` | verified, including fresh temporary HOME/profile acceptance |
-| GUI on a native desktop | verified on the CachyOS development desktop; **not** verified on an Ubuntu desktop session |
-| `aarch64-linux` | not supported in 0.1.0; flake evaluation only, **not built or tested** |
-| Icon | snowflake-and-penguin artwork in `crates/nhs-gui/icons/`, installed at 16–512 px in the hicolor theme |
-| deb / AppImage / Flatpak | not provided |
-| Rollback UI / execution | deliberately absent; History is read-only |
-| End-to-end activation | product never activates; the isolated test-only harness ran build → switch → install → rollback in a sandbox on 2026-11-08 |
-| GitHub Actions Nix builds | verified in run `47541852318` (2026-12-06): `nix build .#nhs-cli .#nhs-gui` and `nix flake check` pass in the `nix` job |
-| Screen-reader speech and full scaling matrix | not fully verified; see `docs/m66-accessibility-report.md` |
+| Rust test suite | 708 tests (663 workspace + 45 GUI), 2026-12-05 |
+| CI | run `47541852318`: `gates` and `nix flake` pass |
+| Nix build, CLI + GUI | `x86_64-linux`, CachyOS host and Ubuntu 24.04 container |
+| Native desktop session | CachyOS verified; **Ubuntu desktop not verified** |
+| Real Home Manager write path | Not verified on this host (no editable Home Manager configuration); scratch-copy and fixture runs only |
+| Nix Doctor | L2 (fixtures); real tools and real-config desktop L3 not run |
+| Flake view | L2; no real flake corpus on the development host |
+| Machine profile | Partial L3: real host/Nix facts; HM version and desktop not verified |
+| Migration | L3 deferred (needs a second machine); no execution path |
+| Export | Partial L3: real export with `no_snapshots`; import/restore not implemented |
+| `aarch64-linux` | Flake evaluation only; not built or tested |
+| Accessible scaling / screen reader | Not fully verified; see `docs/m66-accessibility-report.md` |
+
+## Architecture
+
+| Path | Responsibility |
+| --- | --- |
+| `crates/nhs-core` | Discovery, catalogue, module generation, edit engine, validation, doctor, profile, migration, export |
+| `crates/nhs-app` | Flow and safety gate; no filesystem, process or toolkit access |
+| `crates/nhs-adapter` | The only place a front end touches the world |
+| `crates/nhs-cli` | Headless front end (`nhs`) |
+| `crates/nhs-gui` | Tauri 2 + WebKitGTK desktop application |
+| `crates/nhs-gui-spike-*` | Historical toolkit prototypes, not the product path |
+| `docs/` | Roadmap, strategy, ADRs, gate levels and per-milestone acceptance records |
 
 ## Build and test
-
-Rust workspaces keep their `target/` outside the tree:
 
 ```sh
 CARGO_TARGET_DIR=/var/tmp/nhs-target cargo test --workspace
 CARGO_TARGET_DIR=/var/tmp/nhs-gui-target cargo test --manifest-path crates/nhs-gui/Cargo.toml
-```
-
-The desktop application:
-
-```sh
-CARGO_TARGET_DIR=/var/tmp/nhs-gui-target cargo run --manifest-path crates/nhs-gui/Cargo.toml
-```
-
-Two headless entry points make the behaviour reviewable without a window:
-
-```sh
-nhs-gui --check        # the discovery state as JSON
-nhs-gui --flow-check   # the whole flow against a throw-away HOME and fake toolchain
-```
-
-Everything in one place:
-
-```sh
 sh crates/nhs-gui/scripts/check-all.sh
 ```
 
-## Isolated E2E harness
-
-The test-only Home Manager harness is preflight-only by default. It requires
-explicit store paths; it does not search `PATH` or `NIX_PATH`:
+Headless GUI checks:
 
 ```sh
-NHS_E2E_HM=/nix/store/.../bin/home-manager \
-NHS_E2E_NIXPKGS=/nix/store/...-source \
-scripts/e2e-home-manager.sh --preflight
+nhs-gui --check        # discovery state as JSON
+nhs-gui --flow-check   # whole flow against a throw-away HOME and fake toolchain
 ```
 
-The sandbox is a `0700` tree under `/var/tmp`. The child gets its own `HOME`,
-all `XDG_*` directories, `TMPDIR`, and an empty private `XDG_RUNTIME_DIR` whose
-D-Bus address points at a non-existent socket. The Home Manager profile
-directory is pre-created so Home Manager cannot fall back to
-`/nix/var/nix/profiles/per-user`; the fallback for the fake E2E user is verified
-absent before every run. `NIX_REMOTE=daemon` and `NIX_PATH` are set explicitly;
-systemd service activation is disabled in the generated configuration; and
-`home-manager` runs in its own session/process group so a timeout or signal
-stops the whole tree before the sandbox is removed. The harness snapshots the
-real Home Manager profile, configuration, app state and Home Manager data/cache
-before and after activation.
+## Roadmap
 
-`NHS_E2E_STRICT_ENV=1` turns any inherited `NIX_*`/`HOME_MANAGER_*` state
-variable into an error instead of clearing it. `NHS_E2E_ALLOW_ACTIVATION=1` is
-still required for `--execute`. One authorized run on 2026-11-08 completed
-build → switch → install `hello` → switch → rollback in
-`/var/tmp/nhs-e2e.d45fGg`; the real profile/config/app state were unchanged and
-no systemd/D-Bus command appeared in the logs. The product itself still never
-activates; Gate 8 now has test-only evidence.
-
-The isolation rules have their own suite, also part of
-`crates/nhs-gui/scripts/check-all.sh`:
-
-```sh
-sh scripts/test-e2e-isolation.sh
-```
-
-
-## Safety boundaries
-
-- Writes happen only through `nhs-core`'s `EditEngine::commit`; the GUI source is
-  scanned to prove it never touches files or starts processes.
-- Apply requires a built plan, a successful validation of that exact revision,
-  and an acknowledged diff; the gate is re-checked when the confirmation is
-  pressed, and the same revision cannot be written twice.
-- Validation always runs in a scratch copy; a failed run keeps that copy and
-  records the attempt.
-- Prototype and end-to-end checks run against temporary HOME/state trees, never
-  the user's configuration.
+The authoritative route is [`docs/product-roadmap.md`](docs/product-roadmap.md).
+The next milestones are activation and profile → declarative promotion (M13),
+first-run onboarding (M14), dotfiles/XDG management (M15) and Ubuntu-native
+acceptance (M16). macOS is deferred until the Linux experience is solid.
 
 ## Licence
 
 Apache-2.0 (`LICENSE`). `NOTICE` records the NixBox-derived code and the rule
-that `nix-home-manager-gui` is a design reference only — it carries no licence
-and no code from it is included. Provenance for donated modules sits beside the
-code in `crates/nhs-core/src/donated/<module>/PROVENANCE.md`.
+that `nix-home-manager-gui` is a design reference only; no code from it is
+included. The icon uses Larry Ewing's Tux; attribution is in
+`crates/nhs-gui/icons/README.md`.

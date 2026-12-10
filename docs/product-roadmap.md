@@ -2,7 +2,7 @@
 
 Status: **生效中**（负责人 2026-11-08 确认）
 Applies to: 所有后续里程碑、任务卡、代码评审与发布说明
-Baseline commit: repository baseline `093f9d9`（2026-12-06）；M10–M12 L2 批次 `8490234` 已合并推送为 `8cd712a`，之后只有 CI、图标与文档改动；M9 关闭点为 `01722d3`。`.mcp.json` 与 `协作.md` 不属于本项目提交内容。工作区实时状态以 `git status` 为准。
+Baseline commit: 本地 `master` 为 `88b070d`（2026-12-10），领先 `origin/master`（`093f9d9`，2026-12-06）3 个未推送提交；M10–M12 L2 批次 `8490234` 已合并推送为 `8cd712a`；M9 范围收口点为 `01722d3`。`.mcp.json` 与 `协作.md` 不属于本项目提交内容。工作区实时状态以 `git status` 为准。
 
 这是本项目的长期依据。当代码、任务卡或口头描述与本文件冲突时，先停下来说明冲突，
 由负责人决定改代码还是改本文件；不得由 Agent 自行扩大范围或另立一套路线。
@@ -76,13 +76,13 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 
 ---
 
-## 3. 事实基线（2026-12-05 核对）
+## 3. 事实基线（2026-12-10 核对）
 
 本节记录截至核对日期的项目与真实主机状态，是带时间戳的事实快照，不代表后续持续不变的状态。发生变化时，应在下一次基线核对中更新；历史验收证据保留其原始日期与结果。
 
 | 项目 | 事实 |
 | --- | --- |
-| 分支 / 提交 | `master` = `origin/master`，仓库基线 `093f9d9`（2026-12-06）；M10–M12 L2 批次 `8490234` 已合并为 `8cd712a`；M9 关闭点 `01722d3` |
+| 分支 / 提交 | 本地 `master` 为 `88b070d`（2026-12-10），领先 `origin/master`（`093f9d9`）3 个未推送提交（图标、T7、仓库 URL）；`origin/master` 基线 `093f9d9`（2026-12-06）；M10–M12 L2 批次 `8490234` 已合并为 `8cd712a`；M9 范围收口点 `01722d3` |
 | 标签 | `m6.4` → `2616f2a`（未移动） |
 | 测试门禁 | **708 tests**（workspace 663 + GUI 45），2026-12-05 复核；`check-all.sh` 通过；日志 `/var/tmp/nhs-review-20261205/` |
 | GitHub Actions CI | run `47541852318`（head `d9cf9e4`，2026-12-06）：`gates` 2m25s、`nix` 4m57s，均通过；此前记录 run `42839249949`（head `75ef2c1`） |
@@ -92,8 +92,8 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | M6.6 | 审计、修复与收尾**已完成**（2026-11-04 / 2026-11-09）：`docs/m66-accessibility-audit.md`、`docs/m66-accessibility-report.md`；6 个 GUI 缺陷、skip link、1100×700 默认窗口已处理；环境缺口见下表 |
 | M7（历史，`M7-gens`） | **已关闭 2026-11-08**：generation 只读列表、打包、隔离 E2E、Gate 8 test-only 证据 |
 | M7 (hm) | **只读真机收尾通过 2026-11-16**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；发现并修复 WP7 的 4 个真机缺陷；写路径（真实 plan/validate/apply/diff/backup）仍因本机无可编辑配置而未验证，见 `docs/m7-real-host-closeout.md` |
-| M8 | **只读 Flake Foundation 关闭 2026-11-17**（L2；求值/网络/store/写路径未做），见 `docs/m8-flake-foundation.md` |
-| M9 | **Nix Doctor 关闭 2026-11-17**（L2；真实 nixfmt/statix/deadnix 与真实桌面 L3 未跑），见 `docs/m9-nix-doctor.md` |
+| M8 | **只读 Flake Foundation L2 验收通过 2026-11-17**（范围收口，**不是** gate-levels L4 `CLOSED`；求值/网络/store/写路径未做），见 `docs/m8-flake-foundation.md` |
+| M9 | **Nix Doctor L2 验收通过 2026-11-17**（范围收口，**不是** L4 `CLOSED`；真实 nixfmt/statix/deadnix 与真实配置桌面 L3 未跑），见 `docs/m9-nix-doctor.md` |
 | M10 | **L2 验收通过 2026-12-05**；L3 只读主机/Nix 子集通过（2026-12-05），HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
 | M11 | **L2 验收通过 2026-11-22**；L3 未跑（DEFERRED：需第二台机器），见 `docs/m11-migration.md`、`docs/m11-l3-prerequisites.md` |
 | M12 | **L2 验收通过 2026-11-22**；L3 只读导出通过（`no_snapshots`，2026-12-05），真实快照语料/GUI/import 未验证，见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
@@ -143,7 +143,7 @@ Nix / Nixpkgs 提供底层软件包与依赖管理能力；NHS 提供发现、�
 | **B — Nix Development** | `nix develop`、`nix shell`、`nix-direnv`、`direnv`、devenv；项目级开发环境 | 未实现 | 独立设计 + 进程白名单扩展评审 |
 | **C — Nix System** | NixOS 配置发现、系统 flake、系统 generation、nix-darwin；系统激活需独立安全模型 | 仅只读概念，未实现 | 独立安全设计（高权限），短期不做 |
 | **D — Nix Store** | store 占用分析、`nix store verify`、`optimise`、GC、Cachix、binary cache 诊断 | 未实现 | GC 等破坏性操作需独立确认与保护设计 |
-| **E — Nix Doctor** | nixfmt、statix、deadnix、nixd / nil、配置诊断、build 错误解释 | **已实现（M9，2026-11-17）**；build 错误解释仍由既有 validation `Diagnosis` 提供 | 独立诊断服务，不混入 GUI 或 Home Manager Core |
+| **E — Nix Doctor** | nixfmt、statix、deadnix、`nixd`/`nil`（仅 PATH 存在性探测，不执行）、配置诊断、build 错误解释 | **已实现（M9，L2，2026-11-17）**；build 错误解释仍由既有 validation `Diagnosis` 提供 | 独立诊断服务，不混入 GUI 或 Home Manager Core |
 
 Domain A 优先做成熟；B–E 不得提前动工。
 
@@ -187,7 +187,7 @@ Domain A 优先做成熟；B–E 不得提前动工。
 | M6.6 | 交互与可访问性 | 键盘、焦点、AT-SPI、HiDPI | 审计 + 修复已完成；剩余验证项见 §3 |
 | M7 (hm) | Home Manager 完整体验 | 日常配置管理 | **实现完成、只读真机收尾通过（2026-11-16）**：WP1、WP2（2026-11-09）；WP3.1–WP3.4、WP4、WP5、WP6–WP8（2026-11-16）；WP7 经真机发现并修复 4 个缺陷；写路径真机未验证，见 `docs/m7-real-host-closeout.md` |
 | M8 | Flake Foundation | Flake 发现、解析、关系展示（只读） | **实现完成、只读验证通过（2026-11-17）**：core AST/lock 解析、adapter 有界只读、Flake 六区块页面、`STATE_VERSION=6`；真机 WebKitGTK 用 fixture HOME 验证，本机无真实 flake 根时 Flake 入口禁用并说明原因。未做求值/网络/store/写路径，见 `docs/m8-flake-foundation.md` |
-| M9 | Nix Doctor | 代码诊断与质量检查 | **实现完成、fixture 验证通过（2026-11-17）**：有界只读诊断（nixfmt/statix/deadnix）、PATH-only 的 nixd/nil 评估、用户根边界、`STATE_VERSION=8`、M9.5 的 nixfmt 预览→Diff→校验→确认→单一写入路径。本机无真实工具与真实桌面验收，见 `docs/m9-nix-doctor.md` |
+| M9 | Nix Doctor | 代码诊断与质量检查 | **实现完成、fixture 验证通过（2026-11-17）**：有界只读诊断（nixfmt/statix/deadnix）、PATH-only 的 `nixd`/`nil` 存在性探测（只检测、不执行）、用户根边界、`STATE_VERSION=8`、M9.5 的 nixfmt 预览→Diff→校验→确认→单一写入路径。本机无真实工具、无真实配置桌面验收，见 `docs/m9-nix-doctor.md` |
 | M10 | Machine Profile | 机器环境档案（数据模型优先） | **实现完成、L2 验收通过（2026-12-05）**：`ProfileV1`/`MachineProfileV1` 严格解码与确定性编码、adapter 有界只读采集（2 s/64 KiB/cancel）、`nhs profile --json`；M11 的 A11 复用该出口。L3 只读主机/Nix 子集通过（2026-12-05）；HM 版本/flake/桌面未验证，见 `docs/m10-machine-profile.md`、`docs/m10-m12-l3-read-only.md` |
 | M11 | Migration | 跨设备、跨发行版迁移分析与计划 | **L2 验收通过（2026-11-22），L3 未跑（DEFERRED：需第二台机器）**：只读档案比较、九维比较、迁移计划与 step decline，`STATE_VERSION=9`；证据见 `docs/m11-migration.md`，前置清单见 `docs/m11-l3-prerequisites.md`；A3/A8 保留范围限制 |
 | M12 | Lock & Export | 配置锁定、导出与复现 | **L2 验收通过（2026-11-22）；L3 只读导出通过（2026-12-05，`no_snapshots`）**：只读导出模型、严格 decode/digest、快照投影与脱敏、`nhs export` stdout；无 GUI/import/restore；真实快照语料未验证，证据见 `docs/m12-lock-export.md`、`docs/m10-m12-l3-read-only.md` |
@@ -341,7 +341,7 @@ Nix Environment
 
 ## 12. M9 — Nix Doctor
 
-提供 `nixfmt`、`statix`、`deadnix`、`nixd` / `nil` 集成评估、诊断报告、定位与修复建议。
+提供 `nixfmt`、`statix`、`deadnix` 诊断、`nixd` / `nil` 的 PATH 存在性探测（只检测、不执行）、诊断报告、定位与修复建议。
 格式化与自动修复必须走 Diff + 用户确认；诊断服务独立于 GUI 与 Home Manager Core。
 这些工具缺失时产品必须正常降级，不得成为硬依赖。
 
@@ -457,7 +457,8 @@ L3 REAL-MACHINE ACCEPTANCE / L4 CLOSED）。每个阶段结束必须给出：
   真实桌面启动与 AT-SPI 语义已验证；本机平铺合成器未按默认几何显示窗口，键盘
   焦点由自动化回归覆盖。屏幕阅读器语音、125% / 150% 缩放、真实 200% HiDPI、
   表头语音导航仍是环境/辅助技术验证缺口，不得报成通过。
-- **2026-12-06 当前阶段**：CI 新增 `nix` job，run `47541852318` 通过（`gates` 2m25s、`nix` 4m57s）；应用图标改为多尺寸雪花+企鹅；本轮只做图标与文档一致性清理，不改变里程碑验收级别。仓库基线 `093f9d9`；M10–M12 L2 批次 `8490234` 已合并为 `8cd712a`。以下 M7 段落保留为历史记录。
+- **2026-12-10 当前阶段**：公开描述审计与修正（README、release notes、M8/M9 状态词、定位字符串）；0.1.0 仍不激活、不回滚。下一步是 M13 的设计与边界评审，见 §21 与 `docs/product-strategy.md`。
+- **2026-12-06**：CI 新增 `nix` job，run `47541852318` 通过（`gates` 2m25s、`nix` 4m57s）；应用图标改为多尺寸雪花+企鹅；T7 只做图标与文档一致性清理，不改变里程碑验收级别。仓库基线 `093f9d9`；M10–M12 L2 批次 `8490234` 已合并为 `8cd712a`。以下 M7 段落保留为历史记录。
 - 历史（2026-11-16）当前阶段为 `M7` (hm)：Home Manager 完整体验；WP1 布局识别、WP2 配置状态、
   WP3.1 只读库存、WP3.2 显式增删、WP3.3 冲突提示、WP3.4 搜索分页、
   WP4 错误诊断、WP5 备份说明、WP6 apply 可靠性、WP7 history 交叉校验与
@@ -472,3 +473,27 @@ L3 REAL-MACHINE ACCEPTANCE / L4 CLOSED）。每个阶段结束必须给出：
   不扩大 rollback 权限、不引入系统级激活。
 - M8 之后依次 M9 → M10 → M11 → M12；M8 的解析结果必须被后续阶段复用。
 - 不内置 Neovim；不急于开发 NixOS 管理功能。
+
+---
+
+## 21. 0.2 产品化路线（M13–M21）
+
+详细方针见 `docs/product-strategy.md`。本节只固定编号、依赖和边界，细节在设计
+评审时展开；未开始前不得把任何一条写成已实现。
+
+| 阶段 | 目标 | 边界 / 前置 |
+| --- | --- | --- |
+| M13 | 激活与双模式安装 | 显式激活命令展示、5 秒后出现按钮、快照、profile → 声明式提升事务并在成功后移除 profile 副本；先设计评审 |
+| M14 | 首次运行向导 | 检测 Nix/flakes/Home Manager/allowed-users；初始化配置根；不静默安装系统依赖 |
+| M15 | dotfiles / XDG 管理 | 声明式文件管理、冲突检测；不接管未授权的现有文件 |
+| M16 | Ubuntu 原生验收 | 真实 24.04 桌面全流程；容器/Xvfb 不算 L3 |
+| M17 | 全量目录 GUI | 复用 `fullcatalog`；包详情、来源、许可证；不把快照当实时索引 |
+| M18 | 复现与导入 | 导出 → 新机导入 → 校验 → 激活；restore 单独安全评审 |
+| M19 | macOS | 能力层与 CI 骨架；真实 Mac L3 前不宣传支持 |
+| M20 | 分发与发布工程 | 安装脚本、deb/rpm；不做 AppImage/Flatpak |
+| M21 | 0.2 发布硬化 | 可访问性、i18n、发布清单；最后执行 |
+
+硬依赖：M13 是 M14–M18 的前置；M16 可与 M14/M15 并行，但其“全流程”验收
+必须包含 M13 的激活；M19 不阻塞 Linux；
+所有阶段先 L2，再真实机器 L3。M13 的激活边界与提升事务必须先有 ADR：
+`docs/adr/0001-two-mode-install.md`、`docs/adr/0002-activation-boundary.md`。

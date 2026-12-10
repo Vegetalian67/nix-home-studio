@@ -289,3 +289,8 @@ M11 依赖 M10 代码。建议改为 **两段（M10+M11 基础 / M12）或单批
 - M11 L3 候选机评估（2026-12-05）：iPad Pro 2022 + Henge macOS/nix-darwin 不满足当前 M11 L3（Linux HM 模型、GUI 仅 x86_64-linux、无 `nhs migrate` CLI），记为 not applicable；见 `docs/m11-l3-prerequisites.md`。
 - CI Nix 构建（2026-12-06）：`.github/workflows/ci.yml` 新增 `nix` job（安装 Nix → 构建 `nhs-cli`/`nhs-gui` → `nix flake check`）；run `47541852318` 通过（nix 4m57s，gates 2m25s）。release notes 的旧限制已更新。
 - 图标 + T7（2026-12-06）：多尺寸雪花+企鹅图标接入 Nix/Tauri（`nix build .#nhs-gui` exit 0，8 个 hicolor 尺寸）；对照表 `project-reviews/NHS-T7-CONSISTENCY.md`，状态词/基线/CI/图标一致性已清理，未改代码。
+- 公开描述审计（2026-12-10）：重写 README（EN/zh-CN），修 release notes 的
+  nixd/nil 措辞、roadmap M8/M9 状态词与 M9 桌面措辞、gate-levels 的 L2/L4
+  冲突，统一 flake/desktop/AGENTS 定位；新增 `docs/product-strategy.md`、
+  roadmap §21（M13–M21）与两份 ADR；更新 GitHub About/topics。证据见
+  `project-reviews/NHS-AUDIT-2026-12-10.md`；未改代码、未推送、未打 tag。

@@ -21,6 +21,10 @@ M8/M9 的教训：测试通过、fixture 桌面通过、真实工具/真实配�
 容器、Xvfb、DOM fixture、fake tool 的运行一律计入 **L2**；只有真实机器上的真实二进制与
 真实配置才算 L3。
 
+> 名称说明：L2 的 `READ-ONLY VERIFIED` 描述的是**证据来源**（只读检查、隔离测试、
+> fixture），不表示该里程碑没有受控写入。里程碑是否包含写入以它的范围声明为准；
+> 例如 M9.5 有一次经审查的 `nixfmt` 写入，其证据仍是 L2。
+
 ## 3. 报告格式（强制）
 
 每个阶段/修复批次的报告必须包含：
@@ -38,10 +42,12 @@ M8/M9 的教训：测试通过、fixture 桌面通过、真实工具/真实配�
 | --- | --- |
 | `IMPLEMENTED_UNVERIFIED` | L1 |
 | `VERIFIED_FIXED` | L2，且证据可复现（命令 + 退出码 + 日期） |
-| `CLOSED`（里程碑） | 该里程碑声明范围内的所有级别；缺少 L3 而关闭时，必须在文档写明“L3 未做” |
+| `CLOSED`（里程碑，L4） | 声明范围内的 L1–L3 均达成 |
+| `SCOPE_CLOSED_L2` | 声明范围已交付，但 L3 未做或 DEFERRED；**不是** L4 `CLOSED`，文档必须写明缺哪一项 L3 |
 | `DEFERRED` / `INVALID` / `UNKNOWN` | 不得因本文件生效而自动改变 |
 
-“M9 已关闭”不等于 L3；“fixture HOME 通过”不等于 L3；“CI 绿”只证明 L2。
+旧的“M9 已关闭”说法不等于 L3；“fixture HOME 通过”不等于 L3；“CI 绿”只证明 L2。
+缺少 L3 的里程碑只能写 `SCOPE_CLOSED_L2`（或 L2 验收通过），不得写 `CLOSED`。
 
 ## 5. 记录位置
 

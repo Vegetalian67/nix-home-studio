@@ -1,10 +1,12 @@
 # Nix Home Studio 0.1.0 — technical preview
 
-Status: **release-candidate notes; not published**. Repository baseline:
-`093f9d9` (2026-12-06). The M10–M12 L2 batch `8490234` was merged to `master`
-and pushed as `8cd712a` on 2026-12-05; later commits are CI, icon and
-documentation only. The previous `master`/M9 close-out was `01722d3`. No tag or
-publication has been performed.
+Status: **technical preview; tagged `0.1.0` on 2026-12-10** and published as a
+GitHub pre-release. No binary assets are attached; install from source or the
+flake. Repository baseline before the release commit: `88b070d` (2026-12-10).
+The M10–M12 L2 batch `8490234` was merged to `master` and pushed as `8cd712a`
+on 2026-12-05; later commits are CI, icon and documentation only. The CI Nix
+evidence below was recorded at `d9cf9e4` (2026-12-06). The previous
+`master`/M9 close-out was `01722d3`.
 
 ## Highlights
 
@@ -20,8 +22,11 @@ publication has been performed.
 - Read-only Flake view (M8): static `flake.nix`/`flake.lock` parsing and six
   sections; no evaluation, network, store, or write path.
 - Nix Doctor (M9): bounded read-only nixfmt/statix/deadnix diagnostics,
-  PATH-only nixd/nil evaluation, and M9.5's reviewed nixfmt format apply
-  (preview → diff → validation → confirmation → single write path).
+  PATH-only presence detection for `nixd`/`nil` (detected, never executed), and
+  M9.5's reviewed nixfmt format apply (preview → diff → validation →
+  confirmation → single write path). The page is available only when a Home
+  Manager config root is discoverable (`ClassicHome`/`FlakeHome`); a
+  profile-only layout shows a disabled entry with the reason.
 - Machine Profile (M10): `ProfileV1`/`MachineProfileV1`, bounded read-only
   probes (2 s / 64 KiB / cancel), and `nhs profile --json`.
 - Migration (M11): read-only nine-dimension comparison, digest-bound migration
@@ -109,8 +114,9 @@ standalone binary bundle.
   1 skipped; workspace and GUI clippy green; fmt green; `check-all.sh`,
   migration DOM and i18n checks passed. Logs under
   `/var/tmp/nhs-review-20261205/`.
-- **M8/M9**: closed 2026-11-17 at L2; see `docs/m8-flake-foundation.md` and
-  `docs/m9-nix-doctor.md`.
+- **M8/M9**: `SCOPE_CLOSED_L2` 2026-11-17 (L2 accepted, scope delivered; **not**
+  gate-levels L4 `CLOSED`); real-tool and real-config L3 not run. See
+  `docs/m8-flake-foundation.md` and `docs/m9-nix-doctor.md`.
 - **M10**: L2 accepted 2026-12-05 with 75 M10 tests; partial read-only L3 on
   the real host; see `docs/m10-machine-profile.md` and
   `docs/m10-m12-l3-read-only.md`.

@@ -1,12 +1,14 @@
 # M9 — Nix Doctor: implementation and verification
 
 Status: **L2 READ-ONLY VERIFIED 2026-11-17** (fixtures); real-tool and
-real-desktop acceptance **L3 NOT RUN**
+real-config desktop acceptance **L3 NOT RUN**. L2 names the evidence level, not
+the absence of writes: M9.5 adds one reviewed `nixfmt` write through the edit
+engine.
 Design: `docs/m9-nix-doctor-design.md` (approved 2026-11-17, amended for the
 M9.5 slice)
-Scope: bounded read-only diagnostics with `nixfmt`, `statix`, `deadnix`; a
-PATH-only assessment of `nixd`/`nil`; and one reviewed `nixfmt` change through
-the existing `EditEngine` write path. No `statix fix`, no `deadnix --edit`, no
+Scope: bounded read-only diagnostics with `nixfmt`, `statix`, `deadnix`;
+PATH-only presence detection of `nixd`/`nil` (inventory-only, never run); and one
+reviewed `nixfmt` change through the existing `EditEngine` write path. No `statix fix`, no `deadnix --edit`, no
 `nixfmt <path>`, no shell, no tool installation, no NixOS system-root scan.
 
 ## 1. What was delivered

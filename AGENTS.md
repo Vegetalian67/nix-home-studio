@@ -1,21 +1,30 @@
 # Nix Home Studio — Agent Instructions
 
 ## Mission
-Build a beginner-friendly Linux desktop application that unifies useful workflows from NixBox and nix-home-manager-gui: package discovery, Home Manager module generation, safe configuration editing, build validation, generation history, and rollback.
+Build a beginner-friendly Nix environment manager for Linux (macOS planned) that
+brings Nix's package library and reproducible environments to users of any
+distribution. The product surface includes package discovery, Home Manager
+module generation, safe configuration editing, validation, explicit activation,
+generation history, migration and export. Current code does not activate or roll
+back; those are roadmap items, not shipped capabilities.
 
 ## Current assignment: product phase — follow `docs/product-roadmap.md`
 
 The upstream audit is finished (`docs/upstream-audit.md`) and the application is
-implemented through `M9` (Nix Doctor closed 2026-11-17; `M8` read-only flake
-foundation and `M7-gens` generations/rollback are also closed). Do not re-run
-the audit.
+implemented through `M12` at L2 (M8 read-only flake foundation and M9 Nix Doctor
+were L2-accepted on 2026-11-17; M10–M12 were L2-accepted on 2026-11-22/12-05).
+`M7-gens` generations are read-only; there is no rollback execution. Do not
+re-run the audit.
 
 The authoritative route is **`docs/product-roadmap.md`** (effective 2026-11-08):
 `M6.6` interaction/accessibility (closed out 2026-11-09: skip link and
 1100×700 default window; environment verification gaps remain), `M7` books the
 Home Manager daily experience, then
 `M8` read-only Flake Foundation, `M9` Nix Doctor, `M10` Machine Profile,
-`M11` Migration, `M12` Lock & Export.
+`M11` Migration, `M12` Lock & Export, then the 0.2 productisation route
+(`M13` activation + two-mode install, `M14` onboarding, `M15` dotfiles/XDG,
+`M16` Ubuntu-native acceptance, `M19` macOS) in `docs/product-roadmap.md` §21
+and `docs/product-strategy.md`.
 
 Rules that override any local instinct:
 
@@ -69,10 +78,13 @@ CARGO_TARGET_DIR=/var/tmp/nhs-gui-target cargo run  --manifest-path crates/nhs-g
 E2E 隔离脚本：`scripts/test-e2e-isolation.sh`、`scripts/e2e-home-manager.sh`。
 它们只在隔离环境跑，**不等于真机验收**。
 
-## Current state (2026-11-17)
+## Current state (2026-12-10)
 
-- 0.1.0 技术预览。产品路线以 `docs/product-roadmap.md` 为准；`M9` 的验收记录见
-  `docs/m9-nix-doctor.md`（真实工具与真实桌面验收尚未完成）。
+- 0.1.0 技术预览，代码实现到 `M12`；产品路线以 `docs/product-roadmap.md` 为准。
+- `M8`/`M9` 为 L2（真实工具、真实配置桌面未跑）；`M10`/`M12` 为 L2 + partial L3；
+  `M11` L3 DEFERRED。不要把这些写成 L4 `CLOSED` 或真机全通过。
+- 产品仍**不执行** `home-manager switch`、不执行 rollback、不改系统配置；
+  激活与双模式安装是 `M13` 的设计范围。
 - 进行中的改动以 `git status` 为准，不要根据本文缓存判断工作区；不要 revert 进行中的内容。
 
 ## Audit checklist (completed — historical reference only)

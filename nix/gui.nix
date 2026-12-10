@@ -18,8 +18,8 @@ let
   desktop = makeDesktopItem {
     name = "nix-home-studio";
     desktopName = "Nix Home Studio";
-    genericName = "Home Manager editor";
-    comment = "Browse packages, review a diff, and apply a Home Manager module";
+    genericName = "Nix environment manager";
+    comment = "Add Nix packages to Home Manager and preview every change";
     exec = "nhs-gui";
     icon = "nix-home-studio";
     categories = [ "Utility" ];

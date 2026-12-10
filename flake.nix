@@ -1,5 +1,5 @@
 {
-  description = "Nix Home Studio — a beginner-friendly Home Manager editor";
+  description = "Nix Home Studio — a beginner-friendly Nix environment manager for Linux (macOS planned)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
