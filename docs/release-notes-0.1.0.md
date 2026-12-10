@@ -1,8 +1,9 @@
 # Nix Home Studio 0.1.0 — technical preview
 
-Status: **technical preview; tagged `0.1.0` on 2026-12-10** and published as a
-GitHub pre-release. No binary assets are attached; install from source or the
-flake. Repository baseline before the release commit: `88b070d` (2026-12-10).
+Status: **technical preview; tagged `0.1.0` on 2026-12-10**. No binary assets
+are attached; install from source or the flake. A GitHub Release page is not
+created for this tag. Repository baseline before the release commit: `88b070d`
+(2026-12-10).
 The M10–M12 L2 batch `8490234` was merged to `master` and pushed as `8cd712a`
 on 2026-12-05; later commits are CI, icon and documentation only. The CI Nix
 evidence below was recorded at `d9cf9e4` (2026-12-06). The previous
